@@ -265,7 +265,7 @@ fn parse_event(input: &[u8]) -> Result<ParsedEvent, ()> {
     };
     let mut ev = ParsedEvent::default();
     p.parse_object(|p, key| match key {
-        Some(b"kind") => {
+        b"kind" => {
             if ev.has_kind {
                 return Err(());
             }
@@ -275,14 +275,14 @@ fn parse_event(input: &[u8]) -> Result<ParsedEvent, ()> {
             ev.kind_is_flow_behavior = len.is_some_and(|n| &val[..n] == b"flow_behavior");
             Ok(())
         }
-        Some(b"process") => {
+        b"process" => {
             if ev.has_process {
                 return Err(());
             }
             ev.has_process = true;
             p.parse_process(&mut ev)
         }
-        Some(b"flow") => {
+        b"flow" => {
             if ev.has_flow {
                 return Err(());
             }
@@ -330,7 +330,7 @@ impl<'a> Parser<'a> {
 
     fn parse_object<F>(&mut self, mut on_field: F) -> Result<(), ()>
     where
-        F: FnMut(&mut Self, Option<&[u8]>) -> Result<(), ()>,
+        F: FnMut(&mut Self, &[u8]) -> Result<(), ()>,
     {
         self.expect_byte(b'{')?;
         self.skip_ws();
@@ -343,23 +343,25 @@ impl<'a> Parser<'a> {
         let mut seen_count: usize = 0;
         loop {
             self.skip_ws();
-            let key_len = self.read_small_ascii_string(&mut key_buf)?;
-            if let Some(n) = key_len {
-                let current = &key_buf[..n];
-                for (prev_buf, prev_len) in &seen_keys[..seen_count] {
-                    if usize::from(*prev_len) == n && &prev_buf[..n] == current {
-                        return Err(());
-                    }
-                }
-                if seen_count < seen_keys.len() {
-                    seen_keys[seen_count].0[..n].copy_from_slice(current);
-                    seen_keys[seen_count].1 = n as u8;
-                    seen_count += 1;
+            // Fail closed if any key exceeds 32 bytes (or non-ASCII escape) or if an
+            // object exceeds 24 keys, so duplicate-key detection is never bypassed.
+            let Some(n) = self.read_small_ascii_string(&mut key_buf)? else {
+                return Err(());
+            };
+            let current = &key_buf[..n];
+            for (prev_buf, prev_len) in &seen_keys[..seen_count] {
+                if usize::from(*prev_len) == n && &prev_buf[..n] == current {
+                    return Err(());
                 }
             }
+            if seen_count >= seen_keys.len() {
+                return Err(());
+            }
+            seen_keys[seen_count].0[..n].copy_from_slice(current);
+            seen_keys[seen_count].1 = n as u8;
+            seen_count += 1;
             self.expect_byte(b':')?;
-            let key_slice = key_len.map(|n| &key_buf[..n]);
-            on_field(self, key_slice)?;
+            on_field(self, &key_buf[..n])?;
             self.skip_ws();
             match self.next_byte()? {
                 b',' => continue,
@@ -371,7 +373,7 @@ impl<'a> Parser<'a> {
 
     fn parse_process(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
-            Some(b"category") => {
+            b"category" => {
                 if ev.has_process_category {
                     return Err(());
                 }
@@ -387,42 +389,42 @@ impl<'a> Parser<'a> {
 
     fn parse_flow(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
-            Some(b"window") => {
+            b"window" => {
                 if ev.has_window {
                     return Err(());
                 }
                 ev.has_window = true;
                 p.parse_window(ev)
             }
-            Some(b"peers") => {
+            b"peers" => {
                 if ev.has_peers {
                     return Err(());
                 }
                 ev.has_peers = true;
                 p.parse_peers(ev)
             }
-            Some(b"geo") => {
+            b"geo" => {
                 if ev.has_geo {
                     return Err(());
                 }
                 ev.has_geo = true;
                 p.parse_geo(ev)
             }
-            Some(b"bytes") => {
+            b"bytes" => {
                 if ev.has_bytes {
                     return Err(());
                 }
                 ev.has_bytes = true;
                 p.parse_bytes(ev)
             }
-            Some(b"rate") => {
+            b"rate" => {
                 if ev.has_rate {
                     return Err(());
                 }
                 ev.has_rate = true;
                 p.parse_rate(ev)
             }
-            Some(b"hosts") => {
+            b"hosts" => {
                 if ev.has_hosts_field {
                     return Err(());
                 }
@@ -436,7 +438,7 @@ impl<'a> Parser<'a> {
 
     fn parse_window(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
-            Some(b"observed_ms") => {
+            b"observed_ms" => {
                 if ev.has_observed_ms {
                     return Err(());
                 }
@@ -450,7 +452,7 @@ impl<'a> Parser<'a> {
 
     fn parse_peers(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
-            Some(b"count") => {
+            b"count" => {
                 if ev.has_peers_count {
                     return Err(());
                 }
@@ -458,7 +460,7 @@ impl<'a> Parser<'a> {
                 ev.has_peers_count = true;
                 Ok(())
             }
-            Some(b"new") => {
+            b"new" => {
                 if ev.has_peers_new {
                     return Err(());
                 }
@@ -466,7 +468,7 @@ impl<'a> Parser<'a> {
                 ev.has_peers_new = true;
                 Ok(())
             }
-            Some(b"stun") => {
+            b"stun" => {
                 if ev.has_peers_stun {
                     return Err(());
                 }
@@ -474,7 +476,7 @@ impl<'a> Parser<'a> {
                 ev.has_peers_stun = true;
                 Ok(())
             }
-            Some(b"dtls") => {
+            b"dtls" => {
                 if ev.has_peers_dtls {
                     return Err(());
                 }
@@ -488,7 +490,7 @@ impl<'a> Parser<'a> {
 
     fn parse_geo(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
-            Some(b"asns") => {
+            b"asns" => {
                 if ev.has_geo_asns {
                     return Err(());
                 }
@@ -502,7 +504,7 @@ impl<'a> Parser<'a> {
 
     fn parse_bytes(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
-            Some(b"up") => {
+            b"up" => {
                 if ev.has_bytes_up {
                     return Err(());
                 }
@@ -510,7 +512,7 @@ impl<'a> Parser<'a> {
                 ev.has_bytes_up = true;
                 Ok(())
             }
-            Some(b"down") => {
+            b"down" => {
                 if ev.has_bytes_down {
                     return Err(());
                 }
@@ -524,7 +526,7 @@ impl<'a> Parser<'a> {
 
     fn parse_rate(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
-            Some(b"up_sustained") => {
+            b"up_sustained" => {
                 if ev.has_rate_sustained {
                     return Err(());
                 }
@@ -532,7 +534,7 @@ impl<'a> Parser<'a> {
                 ev.has_rate_sustained = true;
                 Ok(())
             }
-            Some(b"up_peak") => {
+            b"up_peak" => {
                 if ev.has_rate_peak {
                     return Err(());
                 }
@@ -958,7 +960,54 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_json_keys_and_malformed_inputs() {
+    fn passes_small_video_call_short_window_and_non_browser_full_event() {
+        // Typical small SFU WebRTC call (Zoom/Meet/Discord): few peers, 1 ASN.
+        let small_sfu = concat!(
+            r#"{"event_id":"e-sfu","flow":{"bytes":{"down":18000000,"up":15000000},"#,
+            r#""geo":{"asns":1,"countries":1},"hosts":["meet.example.com"],"#,
+            r#""peers":{"count":2,"dtls":2,"new":0,"pattern":0,"stun":2},"#,
+            r#""protocols":{"dtls":2,"stun":2},"rate":{"up_peak":400000,"up_sustained":260000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
+        );
+        assert_eq!(evaluate_event_json(small_sfu.as_bytes()), PASS_JSON);
+
+        // Small 6-peer mesh call: below peer threshold.
+        let small_mesh = concat!(
+            r#"{"event_id":"e-mesh-6","flow":{"bytes":{"down":5000000,"up":18000000},"#,
+            r#""geo":{"asns":5,"countries":2},"hosts":["call.example.com"],"#,
+            r#""peers":{"count":6,"dtls":6,"new":6,"pattern":0,"stun":6},"#,
+            r#""protocols":{"dtls":6,"stun":6},"rate":{"up_peak":500000,"up_sustained":320000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
+        );
+        assert_eq!(evaluate_event_json(small_mesh.as_bytes()), PASS_JSON);
+
+        // Short observation window (`observed_ms < 20_000`) must Pass even with extreme pCDN counts.
+        let short_window = concat!(
+            r#"{"event_id":"e-short","flow":{"bytes":{"down":1000000,"up":90000000},"#,
+            r#""geo":{"asns":20,"countries":9},"hosts":["video.example.com"],"#,
+            r#""peers":{"count":48,"dtls":40,"new":24,"pattern":0,"stun":45},"#,
+            r#""protocols":{"dtls":40,"stun":45},"rate":{"up_peak":2400000,"up_sustained":1500000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":15000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
+        );
+        assert_eq!(evaluate_event_json(short_window.as_bytes()), PASS_JSON);
+
+        // Full pCDN metrics from a non-browser process must Pass.
+        let non_browser = concat!(
+            r#"{"event_id":"e-nonbrowser","flow":{"bytes":{"down":1000000,"up":90000000},"#,
+            r#""geo":{"asns":20,"countries":9},"hosts":[],"#,
+            r#""peers":{"count":48,"dtls":40,"new":24,"pattern":0,"stun":45},"#,
+            r#""protocols":{"dtls":40,"stun":45},"rate":{"up_peak":2400000,"up_sustained":1500000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"name":"torrent"}}"#
+        );
+        assert_eq!(evaluate_event_json(non_browser.as_bytes()), PASS_JSON);
+    }
+
+    #[test]
+    fn rejects_duplicate_json_keys_oversized_keys_and_malformed_inputs() {
         // Duplicate key inside `bytes`.
         let dup_bytes = concat!(
             r#"{"event_id":"e-dup1","flow":{"bytes":{"down":1000,"up":90000000,"up":90000000},"#,
@@ -992,7 +1041,31 @@ mod tests {
         );
         assert_eq!(evaluate_event_json(dup_unknown.as_bytes()), PASS_JSON);
 
-        // Non-browser process & malformed payloads.
+        // Key exceeding 32 bytes fails closed to Pass (cannot bypass duplicate tracking).
+        let long_key = concat!(
+            r#"{"key_exceeding_thirty_two_bytes_12345":1,"flow":{"bytes":{"down":1000,"up":90000000},"#,
+            r#""geo":{"asns":20,"countries":9},"hosts":[],"#,
+            r#""peers":{"count":48,"dtls":40,"new":12,"pattern":0,"stun":45},"#,
+            r#""rate":{"up_peak":2400000,"up_sustained":1500000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","process":{"category":"browser"}}"#
+        );
+        assert_eq!(evaluate_event_json(long_key.as_bytes()), PASS_JSON);
+
+        // Object with > 24 keys fails closed to Pass (cannot bypass duplicate tracking).
+        let too_many_keys = concat!(
+            r#"{"k01":1,"k02":1,"k03":1,"k04":1,"k05":1,"k06":1,"k07":1,"k08":1,"k09":1,"k10":1,"#,
+            r#""k11":1,"k12":1,"k13":1,"k14":1,"k15":1,"k16":1,"k17":1,"k18":1,"k19":1,"k20":1,"#,
+            r#""k21":1,"k22":1,"flow":{"bytes":{"down":1000,"up":90000000},"#,
+            r#""geo":{"asns":20,"countries":9},"hosts":[],"#,
+            r#""peers":{"count":48,"dtls":40,"new":12,"pattern":0,"stun":45},"#,
+            r#""rate":{"up_peak":2400000,"up_sustained":1500000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","process":{"category":"browser"}}"#
+        );
+        assert_eq!(evaluate_event_json(too_many_keys.as_bytes()), PASS_JSON);
+
+        // Malformed payloads.
         for bad in [
             b"" as &[u8],
             b"{",

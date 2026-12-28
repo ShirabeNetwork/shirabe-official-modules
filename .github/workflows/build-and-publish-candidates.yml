@@ -255,7 +255,7 @@ jobs:
             --builder-b-sha256 "${SHA_B}"
 
           MODULE_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "dist/${MODULE_ID}-candidate.json")"
-          if ! [[ "${MODULE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if ! [[ "${MODULE_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "error: unexpected module version '${MODULE_VERSION}'" >&2
             exit 1
           fi
@@ -295,6 +295,7 @@ jobs:
       BUILDER_A_SHA256: ${{ needs.verify.outputs.builder_a_sha256 }}
       BUILDER_B_SHA256: ${{ needs.verify.outputs.builder_b_sha256 }}
       MODULE_VERSION: ${{ needs.verify.outputs.module_version }}
+      GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       # Security boundary: publish NEVER checks out the repo or runs repo scripts;
@@ -331,43 +332,85 @@ jobs:
           elif [ -n "${INPUT_RELEASE_TAG}" ]; then
             RELEASE_TAG="${INPUT_RELEASE_TAG}"
           else
-            RELEASE_TAG="v${MODULE_VERSION}-rc.${GITHUB_SHA:0:12}"
+            # Prefix commit slice with `g` so the prerelease identifier is always valid SemVer 2.0.0
+            # (never a numeric identifier with a leading zero).
+            RELEASE_TAG="v${MODULE_VERSION}-rc.g${GITHUB_SHA:0:12}"
           fi
 
-          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$'
+          TAG_REGEX='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?$'
           if ! [[ "${RELEASE_TAG}" =~ ${TAG_REGEX} ]]; then
-            echo "error: release tag '${RELEASE_TAG}' must match ${TAG_REGEX}" >&2
+            echo "error: release tag '${RELEASE_TAG}' must satisfy strict SemVer 2.0.0 (${TAG_REGEX})" >&2
             exit 1
           fi
 
-          # If the tag already exists remotely, verify it peels to this exact GITHUB_SHA.
-          TAG_VERIFIED=0
-          if REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" 2>/dev/null)"; then
-            REF_TYPE="$(printf '%s' "${REF_JSON}" | jq -r '.object.type')"
-            REF_SHA="$(printf '%s' "${REF_JSON}" | jq -r '.object.sha')"
-            while [ "${REF_TYPE}" = "tag" ]; do
-              TAG_OBJ="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${REF_SHA}")"
-              REF_TYPE="$(printf '%s' "${TAG_OBJ}" | jq -r '.object.type')"
-              REF_SHA="$(printf '%s' "${TAG_OBJ}" | jq -r '.object.sha')"
+          API_BASE="${GITHUB_API_URL:-https://api.github.com}"
+          API_BODY="$(mktemp)"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${API_BODY}" "${NOTES_FILE}"' EXIT
+
+          github_api_get() {
+            local path="$1"
+            HTTP_STATUS="$(curl -sS \
+              -o "${API_BODY}" \
+              -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${API_BASE}${path}")"
+          }
+
+          # Strictly distinguish HTTP 200 vs HTTP 404 vs any other API/auth/rate/5xx error.
+          dereference_tag_commit() {
+            local tag="$1"
+            TAG_EXISTS=0
+            TAG_COMMIT_SHA=""
+            github_api_get "/repos/${GH_REPO}/git/ref/tags/${tag}"
+            if [ "${HTTP_STATUS}" = "404" ]; then
+              return 0
+            fi
+            if [ "${HTTP_STATUS}" != "200" ]; then
+              echo "error: GitHub API GET /repos/${GH_REPO}/git/ref/tags/${tag} failed with HTTP ${HTTP_STATUS}" >&2
+              exit 1
+            fi
+            local ref_type ref_sha
+            ref_type="$(jq -r '.object.type // empty' "${API_BODY}")"
+            ref_sha="$(jq -r '.object.sha // empty' "${API_BODY}")"
+            while [ "${ref_type}" = "tag" ]; do
+              github_api_get "/repos/${GH_REPO}/git/tags/${ref_sha}"
+              if [ "${HTTP_STATUS}" != "200" ]; then
+                echo "error: GitHub API GET /repos/${GH_REPO}/git/tags/${ref_sha} failed with HTTP ${HTTP_STATUS}" >&2
+                exit 1
+              fi
+              ref_type="$(jq -r '.object.type // empty' "${API_BODY}")"
+              ref_sha="$(jq -r '.object.sha // empty' "${API_BODY}")"
             done
-            if [ "${REF_TYPE}" != "commit" ]; then
-              echo "error: unexpected git tag target type '${REF_TYPE}'" >&2
+            if [ "${ref_type}" != "commit" ] || ! [[ "${ref_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "error: unexpected dereferenced tag target type='${ref_type}' sha='${ref_sha}'" >&2
               exit 1
             fi
-            if [ "${REF_SHA}" != "${GITHUB_SHA}" ]; then
-              echo "error: existing tag '${RELEASE_TAG}' points to ${REF_SHA}, refusing to publish for ${GITHUB_SHA}" >&2
+            TAG_EXISTS=1
+            TAG_COMMIT_SHA="${ref_sha}"
+          }
+
+          dereference_tag_commit "${RELEASE_TAG}"
+          if [ "${TAG_EXISTS}" -eq 0 ]; then
+            if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+              echo "error: pushed tag '${RELEASE_TAG}' was not found via GitHub API (HTTP 404)" >&2
               exit 1
             fi
-            TAG_VERIFIED=1
+          elif [ "${TAG_COMMIT_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "error: existing tag '${RELEASE_TAG}' points to ${TAG_COMMIT_SHA}, refusing to publish for ${GITHUB_SHA}" >&2
+            exit 1
           fi
 
-          # Refuse to overwrite existing release assets (NEVER use --clobber).
-          if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" 2>/dev/null)"; then
-            if [ "${TAG_VERIFIED}" -ne 1 ]; then
+          # Strictly check whether a Release already exists (HTTP 200 vs HTTP 404; fail on any other status).
+          github_api_get "/repos/${GH_REPO}/releases/tags/${RELEASE_TAG}"
+          if [ "${HTTP_STATUS}" = "200" ]; then
+            if [ "${TAG_EXISTS}" -ne 1 ]; then
               echo "error: release '${RELEASE_TAG}' exists without a verified matching tag commit" >&2
               exit 1
             fi
-            EXISTING_ASSETS="$(printf '%s' "${REL_JSON}" | jq -r '.assets[].name')"
+            EXISTING_ASSETS="$(jq -r '.assets[].name' "${API_BODY}")"
             for asset in "${MODULE_ID}.zip" "module.toml" "${MODULE_ID}-candidate.json"; do
               if printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq -- "${asset}"; then
                 echo "error: release '${RELEASE_TAG}' already has asset '${asset}'; refusing to overwrite" >&2
@@ -378,10 +421,17 @@ jobs:
               "${ZIP_PATH}" \
               "${TOML_PATH}" \
               "${CAND_PATH}"
+            dereference_tag_commit "${RELEASE_TAG}"
+            if [ "${TAG_EXISTS}" -ne 1 ] || [ "${TAG_COMMIT_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "error: post-upload tag '${RELEASE_TAG}' verification failed (commit='${TAG_COMMIT_SHA}')" >&2
+              exit 1
+            fi
             exit 0
+          elif [ "${HTTP_STATUS}" != "404" ]; then
+            echo "error: GitHub API GET /repos/${GH_REPO}/releases/tags/${RELEASE_TAG} failed with HTTP ${HTTP_STATUS}" >&2
+            exit 1
           fi
 
-          NOTES_FILE="$(mktemp)"
           cat > "${NOTES_FILE}" <<EOF
           Unsigned reproducible build candidate for \`${MODULE_ID}\`.
 
@@ -405,4 +455,10 @@ jobs:
             "${EXTRA_ARGS[@]}" \
             --title "Unsigned Candidate: ${MODULE_ID} (${RELEASE_TAG})" \
             --notes-file "${NOTES_FILE}"
-          rm -f "${NOTES_FILE}"
+
+          # Post-create tag verification: confirm the tag exists and dereferences to exact GITHUB_SHA.
+          dereference_tag_commit "${RELEASE_TAG}"
+          if [ "${TAG_EXISTS}" -ne 1 ] || [ "${TAG_COMMIT_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "error: post-create tag '${RELEASE_TAG}' points to '${TAG_COMMIT_SHA}', expected '${GITHUB_SHA}'" >&2
+            exit 1
+          fi

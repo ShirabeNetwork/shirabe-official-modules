@@ -25,7 +25,14 @@ EOF
   exit 2
 }
 
+NL="$(printf '\n_')"
+NL="${NL%_}"
+CR="$(printf '\r')"
+
 match_ere() {
+  case "$1" in
+    *"${NL}"*|*"${CR}"*) return 1 ;;
+  esac
   printf '%s\n' "$1" | grep -Eq -- "$2"
 }
 

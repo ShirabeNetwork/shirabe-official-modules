@@ -117,8 +117,14 @@ docker run --rm --read-only --network=none \
     --module browser-p2p-guard \
     --out /out
 
-# 3. Compare printed ARTIFACT_SHA256 against the published index.toml / GitHub Release
+# 3. Compare printed ARTIFACT_SHA256 against the unsigned CI candidate ZIP
+#    attached to the corresponding GitHub Release (`<module_id>.zip`).
 sha256sum /tmp/om-repro-out/browser-p2p-guard.zip
 ```
+
+> **Unsigned CI candidate vs. published signed bundle:**
+> The local offline Docker rebuild above reproduces the **unsigned CI candidate ZIP** (the GitHub Release asset containing only `charms/<module_id>.wasm` and `module.toml`), whose SHA-256 matches `builder_a_sha256`, `builder_b_sha256`, and `netcup`'s independent rebuild attestation.
+>
+> The final published bundle served from `https://shirabe.de/official-modules/artifacts/<module_id>/<version>/<module_id>.zip` additionally embeds `module.toml.minisig` produced by the isolated offline `kirika-sign` service and is verified end-to-end via `official-modules-verify` (checking the outer `<module_id>.zip.minisig`, the embedded inner `module.toml.minisig`, and `bundle-sha256` against the signed `index.toml`).
 
 See [KEYS.md](KEYS.md) for instructions on verifying published `index.toml` and artifact `.minisig` signatures against our public Ed25519 keys.
