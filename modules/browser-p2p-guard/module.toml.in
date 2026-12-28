@@ -5,7 +5,7 @@ id = "browser-p2p-guard"
 name = "Browser P2P Guard"
 version = "1.0.0"
 author = "Shirabe Network"
-description = "Detects and blocks browser-based WebRTC/P2P background upload swarms (pCDN) while permitting normal browsing and video calls."
+description = "Conservatively detects and blocks sustained, asymmetric multi-ASN browser WebRTC/P2P background upload swarms (pCDN) using peer-fanout and upload-ratio heuristics."
 homepage = "https://github.com/ShirabeNetwork/shirabe-official-modules"
 min-core = "0.3.3"
 
@@ -18,12 +18,12 @@ ru = "Защита от P2P-раздачи в браузере"
 zh = "浏览器 P2P 后台上传防护"
 
 [module.description-l10n]
-de = "Erkennt und blockiert browserbasierte WebRTC/P2P-Hintergrund-Upload-Schwärme (pCDN), während normales Surfen und Videoanrufe erlaubt bleiben."
-en = "Detects and blocks browser-based WebRTC/P2P background upload swarms (pCDN) while permitting normal browsing and video calls."
-es = "Detecta y bloquea enjambres de subida en segundo plano WebRTC/P2P en el navegador (pCDN) mientras permite la navegación normal y las videollamadas."
-fr = "Détecte et bloque les essaims d'envoi en arrière-plan WebRTC/P2P dans le navigateur (pCDN) tout en autorisant la navigation normale et les appels vidéo."
-ru = "Обнаруживает и блокирует фоновые WebRTC/P2P-раздачи в браузере (pCDN), не мешая обычному просмотру страниц и видеозвонкам."
-zh = "检测并拦截浏览器基于 WebRTC/P2P 的后台上传节点行为（pCDN），同时放行正常浏览与视频通话。"
+de = "Erkennt und blockiert mithilfe konservativer Heuristiken für Multi-ASN-Peer-Streuung und asymmetrische Upload-Raten anhaltende browserbasierte WebRTC/P2P-Hintergrund-Upload-Schwärme (pCDN)."
+en = "Conservatively detects and blocks sustained, asymmetric multi-ASN browser WebRTC/P2P background upload swarms (pCDN) using peer-fanout and upload-ratio heuristics."
+es = "Detecta y bloquea de forma conservadora enjambres sostenidos y asimétricos multi-ASN de subida en segundo plano WebRTC/P2P en el navegador (pCDN) mediante heurísticas de dispersión de pares y relación de subida."
+fr = "Détecte et bloque de manière conservatrice les essaims d'envoi WebRTC/P2P en arrière-plan soutenus et asymétriques multi-ASN dans le navigateur (pCDN) grâce à des heuristiques de dispersion de pairs et de ratio d'envoi."
+ru = "Консервативно обнаруживает и блокирует устойчивые асимметричные много-ASN фоновые WebRTC/P2P-раздачи в браузере (pCDN) с помощью эвристик разброса пиров и соотношения исходящего трафика."
+zh = "基于多 ASN 节点扇出与非对称上传比例等保守启发式策略，检测并拦截浏览器持续性的 WebRTC/P2P 后台上传节点行为（pCDN）。"
 
 [[charms]]
 id = "browser-p2p-guard"

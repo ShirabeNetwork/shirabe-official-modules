@@ -1,8 +1,8 @@
 //! Official Kirika `flow_behavior` WASM Charm: `browser-p2p-guard`.
 //!
-//! Detects and blocks browser-based WebRTC/P2P background upload swarms (pCDN)
-//! while permitting normal web browsing, downloads, and video calls (Zoom, Meet,
-//! Discord, etc.).
+//! Conservatively detects and blocks sustained, asymmetric multi-ASN browser
+//! WebRTC/P2P background upload swarms (pCDN) using peer-fanout, peer-churn,
+//! and upload-ratio heuristics.
 //!
 //! Zero external crate dependencies, `#![no_std]` on `wasm32-unknown-unknown`,
 //! zero WASI imports, and zero heap allocations.
@@ -112,40 +112,59 @@ const ALERT_NO_HOST_JSON: &str = r#"{"verdict":"alert","alert":{"category":"poli
 const ALERT_WITH_HOST_JSON: &str = r#"{"verdict":"alert","alert":{"category":"policy","severity":"warning","evidence":[{"ref":"flow.peers"},{"ref":"flow.rate"},{"ref":"flow.geo"},{"ref":"flow.hosts[0]"}],"detail":"browser_p2p_upload_suspected"}}"#;
 
 // ---------------------------------------------------------------------------
-// Conservative Anti-pCDN Scoring Policy
+// Conservative Asymmetric Multi-ASN Anti-pCDN Scoring Policy
 // ---------------------------------------------------------------------------
 
 const MIB: u64 = 1024 * 1024;
 const MIN_OBSERVED_MS: u64 = 20_000;
 const MIN_ALERT_BYTES_UP: u64 = 8 * MIB;
-const MIN_BLOCK_BYTES_UP: u64 = 15 * MIB;
+const MIN_BLOCK_BYTES_UP: u64 = 20 * MIB;
+const MIN_ALERT_RATE_SUSTAINED: u64 = 250_000;
+const MIN_BLOCK_RATE_SUSTAINED: u64 = 600_000;
+const MIN_BLOCK_RATE_PEAK: u64 = 1_800_000;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ParsedEvent {
+    has_kind: bool,
     kind_is_flow_behavior: bool,
+    has_process: bool,
+    has_process_category: bool,
     process_is_browser: bool,
+    has_flow: bool,
     has_window: bool,
+    has_observed_ms: bool,
     observed_ms: u64,
     has_peers: bool,
+    has_peers_count: bool,
     peers_count: u64,
+    has_peers_new: bool,
+    peers_new: u64,
+    has_peers_stun: bool,
     peers_stun: u64,
+    has_peers_dtls: bool,
     peers_dtls: u64,
+    has_geo: bool,
     has_geo_asns: bool,
     geo_asns: u64,
     has_bytes: bool,
+    has_bytes_up: bool,
     bytes_up: u64,
+    has_bytes_down: bool,
     bytes_down: u64,
     has_rate: bool,
+    has_rate_sustained: bool,
     rate_up_sustained: u64,
+    has_rate_peak: bool,
     rate_up_peak: u64,
+    has_hosts_field: bool,
     has_hosts: bool,
 }
 
 /// Evaluate a Kirika canonical `flow_behavior` JSON event and return a static
 /// verdict JSON string (`"{}"`, Alert, or Block).
 ///
-/// Fail-safe: any malformed JSON, missing required metric, non-browser process,
-/// or unsupported event kind returns `"{}"` (Pass).
+/// Fail-safe: any malformed JSON, duplicate key, missing required metric,
+/// non-browser process, or unsupported event kind returns `"{}"` (Pass).
 pub fn evaluate_event_json(input: &[u8]) -> &'static str {
     match parse_event(input) {
         Ok(ev) => evaluate_parsed(ev),
@@ -154,15 +173,21 @@ pub fn evaluate_event_json(input: &[u8]) -> &'static str {
 }
 
 fn evaluate_parsed(ev: ParsedEvent) -> &'static str {
-    // Hard prerequisites: browser `flow_behavior` event with all required metric groups
-    // present (also guarantees every emitted evidence reference resolves in Core).
-    if !ev.kind_is_flow_behavior
+    // Hard prerequisites: browser `flow_behavior` event with every required metric
+    // explicitly present (missing `bytes.down`, `peers.new`, or `rate.up_peak` never
+    // silently substitute for real values; also guarantees every cited evidence
+    // reference resolves in Core).
+    if !ev.has_kind
+        || !ev.kind_is_flow_behavior
+        || !ev.has_process_category
         || !ev.process_is_browser
-        || !ev.has_window
-        || !ev.has_peers
+        || !ev.has_observed_ms
+        || !ev.has_peers_count
+        || (!ev.has_peers_stun && !ev.has_peers_dtls)
         || !ev.has_geo_asns
-        || !ev.has_bytes
-        || !ev.has_rate
+        || !ev.has_bytes_up
+        || !ev.has_bytes_down
+        || !ev.has_rate_sustained
     {
         return PASS_JSON;
     }
@@ -176,29 +201,25 @@ fn evaluate_parsed(ev: ParsedEvent) -> &'static str {
         return PASS_JSON;
     }
 
-    // Asymmetric upload check: separates pCDN background upload swarms from normal
-    // browser downloads and symmetric video calls.
-    if ev.bytes_up < MIN_ALERT_BYTES_UP {
-        return PASS_JSON;
-    }
-    if u128::from(ev.bytes_up) * 2 < u128::from(ev.bytes_down) {
-        return PASS_JSON;
-    }
+    let up = u128::from(ev.bytes_up);
+    let down = u128::from(ev.bytes_down);
 
-    // Block verdict: high-confidence browser pCDN upload swarm.
-    let block_standard = ev.peers_count >= 20
-        && stun_or_dtls >= 12
-        && ev.geo_asns >= 6
-        && (ev.rate_up_sustained >= 500_000 || ev.rate_up_peak >= 1_500_000)
-        && ev.bytes_up >= MIN_BLOCK_BYTES_UP
-        && ev.bytes_up >= ev.bytes_down;
+    // Block verdict: strong upload asymmetry (upload >= 3x download), high volume
+    // (>= 20 MiB), multi-ASN fan-out (>= 8 ASNs), WebRTC peer fan-out (>= 20 peers,
+    // >= 12 STUN/DTLS), and peer churn (`peers.new >= 8`) to separate pCDN swarms
+    // from symmetric WebRTC mesh video calls.
+    let block_rate_ok = ev.rate_up_sustained >= MIN_BLOCK_RATE_SUSTAINED
+        || (ev.has_rate_peak && ev.rate_up_peak >= MIN_BLOCK_RATE_PEAK);
 
-    let block_extreme = ev.peers_count >= 30
+    if ev.bytes_up >= MIN_BLOCK_BYTES_UP
+        && up >= down * 3
+        && ev.peers_count >= 20
         && stun_or_dtls >= 12
+        && ev.has_peers_new
+        && ev.peers_new >= 8
         && ev.geo_asns >= 8
-        && ev.rate_up_sustained >= 1_000_000;
-
-    if block_standard || block_extreme {
+        && block_rate_ok
+    {
         return if ev.has_hosts {
             BLOCK_WITH_HOST_JSON
         } else {
@@ -206,8 +227,13 @@ fn evaluate_parsed(ev: ParsedEvent) -> &'static str {
         };
     }
 
-    // Alert verdict: moderate suspicious browser P2P upload swarm.
-    if ev.geo_asns >= 4 && (ev.rate_up_sustained >= 200_000 || ev.bytes_up >= MIN_ALERT_BYTES_UP) {
+    // Alert verdict: moderate asymmetric (upload >= 2x download) multi-ASN browser
+    // P2P upload above sustained upload rate floor (`250_000` B/s).
+    if ev.geo_asns >= 5
+        && ev.bytes_up >= MIN_ALERT_BYTES_UP
+        && up >= down * 2
+        && ev.rate_up_sustained >= MIN_ALERT_RATE_SUSTAINED
+    {
         return if ev.has_hosts {
             ALERT_WITH_HOST_JSON
         } else {
@@ -219,7 +245,7 @@ fn evaluate_parsed(ev: ParsedEvent) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-Allocation, Zero-Panic RFC 8259 JSON Parser (bounded nesting depth)
+// Zero-Allocation, Zero-Panic RFC 8259 JSON Parser (strict duplicate-key check)
 // ---------------------------------------------------------------------------
 
 const MAX_JSON_DEPTH: usize = 16;
@@ -240,13 +266,29 @@ fn parse_event(input: &[u8]) -> Result<ParsedEvent, ()> {
     let mut ev = ParsedEvent::default();
     p.parse_object(|p, key| match key {
         Some(b"kind") => {
+            if ev.has_kind {
+                return Err(());
+            }
+            ev.has_kind = true;
             let mut val = [0u8; 32];
             let len = p.read_small_ascii_string(&mut val)?;
             ev.kind_is_flow_behavior = len.is_some_and(|n| &val[..n] == b"flow_behavior");
             Ok(())
         }
-        Some(b"process") => p.parse_process(&mut ev),
-        Some(b"flow") => p.parse_flow(&mut ev),
+        Some(b"process") => {
+            if ev.has_process {
+                return Err(());
+            }
+            ev.has_process = true;
+            p.parse_process(&mut ev)
+        }
+        Some(b"flow") => {
+            if ev.has_flow {
+                return Err(());
+            }
+            ev.has_flow = true;
+            p.parse_flow(&mut ev)
+        }
         _ => p.skip_value(1),
     })?;
     p.skip_ws();
@@ -297,9 +339,24 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let mut key_buf = [0u8; 32];
+        let mut seen_keys = [([0u8; 32], 0u8); 24];
+        let mut seen_count: usize = 0;
         loop {
             self.skip_ws();
             let key_len = self.read_small_ascii_string(&mut key_buf)?;
+            if let Some(n) = key_len {
+                let current = &key_buf[..n];
+                for (prev_buf, prev_len) in &seen_keys[..seen_count] {
+                    if usize::from(*prev_len) == n && &prev_buf[..n] == current {
+                        return Err(());
+                    }
+                }
+                if seen_count < seen_keys.len() {
+                    seen_keys[seen_count].0[..n].copy_from_slice(current);
+                    seen_keys[seen_count].1 = n as u8;
+                    seen_count += 1;
+                }
+            }
             self.expect_byte(b':')?;
             let key_slice = key_len.map(|n| &key_buf[..n]);
             on_field(self, key_slice)?;
@@ -315,6 +372,10 @@ impl<'a> Parser<'a> {
     fn parse_process(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
             Some(b"category") => {
+                if ev.has_process_category {
+                    return Err(());
+                }
+                ev.has_process_category = true;
                 let mut val = [0u8; 32];
                 let len = p.read_small_ascii_string(&mut val)?;
                 ev.process_is_browser = len.is_some_and(|n| &val[..n] == b"browser");
@@ -326,12 +387,46 @@ impl<'a> Parser<'a> {
 
     fn parse_flow(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
-            Some(b"window") => p.parse_window(ev),
-            Some(b"peers") => p.parse_peers(ev),
-            Some(b"geo") => p.parse_geo(ev),
-            Some(b"bytes") => p.parse_bytes(ev),
-            Some(b"rate") => p.parse_rate(ev),
+            Some(b"window") => {
+                if ev.has_window {
+                    return Err(());
+                }
+                ev.has_window = true;
+                p.parse_window(ev)
+            }
+            Some(b"peers") => {
+                if ev.has_peers {
+                    return Err(());
+                }
+                ev.has_peers = true;
+                p.parse_peers(ev)
+            }
+            Some(b"geo") => {
+                if ev.has_geo {
+                    return Err(());
+                }
+                ev.has_geo = true;
+                p.parse_geo(ev)
+            }
+            Some(b"bytes") => {
+                if ev.has_bytes {
+                    return Err(());
+                }
+                ev.has_bytes = true;
+                p.parse_bytes(ev)
+            }
+            Some(b"rate") => {
+                if ev.has_rate {
+                    return Err(());
+                }
+                ev.has_rate = true;
+                p.parse_rate(ev)
+            }
             Some(b"hosts") => {
+                if ev.has_hosts_field {
+                    return Err(());
+                }
+                ev.has_hosts_field = true;
                 ev.has_hosts = p.parse_hosts()?;
                 Ok(())
             }
@@ -342,8 +437,11 @@ impl<'a> Parser<'a> {
     fn parse_window(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
             Some(b"observed_ms") => {
+                if ev.has_observed_ms {
+                    return Err(());
+                }
                 ev.observed_ms = p.read_u64()?;
-                ev.has_window = true;
+                ev.has_observed_ms = true;
                 Ok(())
             }
             _ => p.skip_value(3),
@@ -353,16 +451,35 @@ impl<'a> Parser<'a> {
     fn parse_peers(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
             Some(b"count") => {
+                if ev.has_peers_count {
+                    return Err(());
+                }
                 ev.peers_count = p.read_u64()?;
-                ev.has_peers = true;
+                ev.has_peers_count = true;
+                Ok(())
+            }
+            Some(b"new") => {
+                if ev.has_peers_new {
+                    return Err(());
+                }
+                ev.peers_new = p.read_u64()?;
+                ev.has_peers_new = true;
                 Ok(())
             }
             Some(b"stun") => {
+                if ev.has_peers_stun {
+                    return Err(());
+                }
                 ev.peers_stun = p.read_u64()?;
+                ev.has_peers_stun = true;
                 Ok(())
             }
             Some(b"dtls") => {
+                if ev.has_peers_dtls {
+                    return Err(());
+                }
                 ev.peers_dtls = p.read_u64()?;
+                ev.has_peers_dtls = true;
                 Ok(())
             }
             _ => p.skip_value(3),
@@ -372,6 +489,9 @@ impl<'a> Parser<'a> {
     fn parse_geo(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
             Some(b"asns") => {
+                if ev.has_geo_asns {
+                    return Err(());
+                }
                 ev.geo_asns = p.read_u64()?;
                 ev.has_geo_asns = true;
                 Ok(())
@@ -383,12 +503,19 @@ impl<'a> Parser<'a> {
     fn parse_bytes(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
             Some(b"up") => {
+                if ev.has_bytes_up {
+                    return Err(());
+                }
                 ev.bytes_up = p.read_u64()?;
-                ev.has_bytes = true;
+                ev.has_bytes_up = true;
                 Ok(())
             }
             Some(b"down") => {
+                if ev.has_bytes_down {
+                    return Err(());
+                }
                 ev.bytes_down = p.read_u64()?;
+                ev.has_bytes_down = true;
                 Ok(())
             }
             _ => p.skip_value(3),
@@ -398,13 +525,19 @@ impl<'a> Parser<'a> {
     fn parse_rate(&mut self, ev: &mut ParsedEvent) -> Result<(), ()> {
         self.parse_object(|p, key| match key {
             Some(b"up_sustained") => {
+                if ev.has_rate_sustained {
+                    return Err(());
+                }
                 ev.rate_up_sustained = p.read_u64()?;
-                ev.has_rate = true;
+                ev.has_rate_sustained = true;
                 Ok(())
             }
             Some(b"up_peak") => {
+                if ev.has_rate_peak {
+                    return Err(());
+                }
                 ev.rate_up_peak = p.read_u64()?;
-                ev.has_rate = true;
+                ev.has_rate_peak = true;
                 Ok(())
             }
             _ => p.skip_value(3),
@@ -418,15 +551,13 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Ok(false);
         }
-        let mut non_empty = false;
         loop {
             self.skip_ws();
             self.skip_string()?;
-            non_empty = true;
             self.skip_ws();
             match self.next_byte()? {
                 b',' => continue,
-                b']' => return Ok(non_empty),
+                b']' => return Ok(true),
                 _ => return Err(()),
             }
         }
@@ -654,7 +785,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_heavy_pcdn_upload_swarm_with_host() {
+    fn blocks_clear_pcdn_asymmetric_upload_swarm_with_host() {
         let event = concat!(
             r#"{"event_id":"e-1","flow":{"bytes":{"down":6000000,"up":90000000},"#,
             r#""geo":{"asns":20,"countries":9},"hosts":["video.example.com"],"patterns":[],"#,
@@ -667,12 +798,12 @@ mod tests {
     }
 
     #[test]
-    fn blocks_heavy_pcdn_upload_swarm_without_host_when_hosts_empty() {
+    fn blocks_clear_pcdn_asymmetric_upload_swarm_without_host() {
         let event = concat!(
-            r#"{"event_id":"e-2","flow":{"bytes":{"down":5000000,"up":25000000},"#,
-            r#""geo":{"asns":8,"countries":3},"hosts":[],"#,
+            r#"{"event_id":"e-2","flow":{"bytes":{"down":6000000,"up":25000000},"#,
+            r#""geo":{"asns":10,"countries":3},"hosts":[],"#,
             r#""peers":{"count":24,"dtls":18,"new":10,"pattern":0,"stun":20},"#,
-            r#""protocols":{"dtls":18,"stun":20},"rate":{"up_peak":1600000,"up_sustained":600000},"#,
+            r#""protocols":{"dtls":18,"stun":20},"rate":{"up_peak":1900000,"up_sustained":700000},"#,
             r#""window":{"length_ms":60000,"observed_ms":45000,"trigger":"window"}},"#,
             r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
         );
@@ -680,83 +811,143 @@ mod tests {
     }
 
     #[test]
-    fn blocks_extreme_high_rate_swarm_even_with_higher_download() {
+    fn alerts_on_moderate_asymmetric_upload() {
         let event = concat!(
-            r#"{"event_id":"e-3","flow":{"bytes":{"down":90000000,"up":65000000},"#,
-            r#""geo":{"asns":10,"countries":4},"hosts":["stream.example.org"],"#,
-            r#""peers":{"count":35,"dtls":28,"new":15,"pattern":0,"stun":30},"#,
-            r#""protocols":{"dtls":28,"stun":30},"rate":{"up_peak":1800000,"up_sustained":1100000},"#,
-            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
-            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
-        );
-        assert_eq!(evaluate_event_json(event.as_bytes()), BLOCK_WITH_HOST_JSON);
-    }
-
-    #[test]
-    fn alerts_on_moderate_suspicious_swarm() {
-        let event = concat!(
-            r#"{"event_id":"e-4","flow":{"bytes":{"down":12000000,"up":10000000},"#,
+            r#"{"event_id":"e-3","flow":{"bytes":{"down":4000000,"up":10000000},"#,
             r#""geo":{"asns":5,"countries":2},"hosts":[],"#,
             r#""peers":{"count":14,"dtls":9,"new":4,"pattern":0,"stun":10},"#,
-            r#""protocols":{"dtls":9,"stun":10},"rate":{"up_peak":450000,"up_sustained":250000},"#,
+            r#""protocols":{"dtls":9,"stun":10},"rate":{"up_peak":450000,"up_sustained":300000},"#,
             r#""window":{"length_ms":60000,"observed_ms":35000,"trigger":"window"}},"#,
             r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
         );
         assert_eq!(evaluate_event_json(event.as_bytes()), ALERT_NO_HOST_JSON);
+
+        let with_host = concat!(
+            r#"{"event_id":"e-3b","flow":{"bytes":{"down":4000000,"up":10000000},"#,
+            r#""geo":{"asns":5,"countries":2},"hosts":["stream.example.org"],"#,
+            r#""peers":{"count":14,"dtls":9,"new":4,"pattern":0,"stun":10},"#,
+            r#""protocols":{"dtls":9,"stun":10},"rate":{"up_peak":450000,"up_sustained":300000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":35000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
+        );
+        assert_eq!(
+            evaluate_event_json(with_host.as_bytes()),
+            ALERT_WITH_HOST_JSON
+        );
     }
 
     #[test]
-    fn passes_video_call_with_sfu_or_small_mesh() {
-        // Typical Zoom/Meet/Discord WebRTC call: few peers, 1-2 ASNs.
-        let sfu = concat!(
-            r#"{"event_id":"e-5","flow":{"bytes":{"down":18000000,"up":15000000},"#,
-            r#""geo":{"asns":1,"countries":1},"hosts":["meet.example.com"],"#,
-            r#""peers":{"count":2,"dtls":2,"new":0,"pattern":0,"stun":2},"#,
-            r#""protocols":{"dtls":2,"stun":2},"rate":{"up_peak":400000,"up_sustained":260000},"#,
+    fn passes_large_symmetric_webrtc_mesh_video_call() {
+        // 20-peer / 6-ASN / 36 MiB symmetric WebRTC mesh video call must Pass (never Block).
+        let mesh_20 = concat!(
+            r#"{"event_id":"e-mesh-20","flow":{"bytes":{"down":37748736,"up":37748736},"#,
+            r#""geo":{"asns":6,"countries":3},"hosts":["meet.example.com"],"#,
+            r#""peers":{"count":20,"dtls":20,"new":2,"pattern":0,"stun":20},"#,
+            r#""protocols":{"dtls":20,"stun":20},"rate":{"up_peak":800000,"up_sustained":600000},"#,
             r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
             r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
         );
-        assert_eq!(evaluate_event_json(sfu.as_bytes()), PASS_JSON);
+        assert_eq!(evaluate_event_json(mesh_20.as_bytes()), PASS_JSON);
 
-        // 6-person WebRTC mesh call: below peer threshold.
-        let mesh = concat!(
-            r#"{"event_id":"e-6","flow":{"bytes":{"down":20000000,"up":18000000},"#,
-            r#""geo":{"asns":5,"countries":2},"hosts":["call.example.com"],"#,
-            r#""peers":{"count":6,"dtls":6,"new":0,"pattern":0,"stun":6},"#,
-            r#""protocols":{"dtls":6,"stun":6},"rate":{"up_peak":500000,"up_sustained":320000},"#,
+        // Even with high peer churn and 10 ASNs, symmetric traffic stays Pass.
+        let symmetric_high_asn = concat!(
+            r#"{"event_id":"e-mesh-sym","flow":{"bytes":{"down":37748736,"up":37748736},"#,
+            r#""geo":{"asns":10,"countries":4},"hosts":["call.example.com"],"#,
+            r#""peers":{"count":24,"dtls":24,"new":12,"pattern":0,"stun":24},"#,
+            r#""protocols":{"dtls":24,"stun":24},"rate":{"up_peak":1900000,"up_sustained":700000},"#,
             r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
             r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
         );
-        assert_eq!(evaluate_event_json(mesh.as_bytes()), PASS_JSON);
+        assert_eq!(
+            evaluate_event_json(symmetric_high_asn.as_bytes()),
+            PASS_JSON
+        );
     }
 
     #[test]
-    fn passes_normal_download_and_short_windows_and_missing_geo() {
-        // Download-heavy traffic (bytes.up * 2 < bytes.down).
-        let download = concat!(
-            r#"{"event_id":"e-7","flow":{"bytes":{"down":120000000,"up":10000000},"#,
+    fn passes_high_download_streaming_and_slow_trickle() {
+        // High-download normal streaming.
+        let streaming = concat!(
+            r#"{"event_id":"e-stream","flow":{"bytes":{"down":120000000,"up":10000000},"#,
             r#""geo":{"asns":10,"countries":4},"hosts":["cdn.example.com"],"#,
-            r#""peers":{"count":24,"dtls":18,"new":6,"pattern":0,"stun":20},"#,
-            r#""protocols":{"dtls":18,"stun":20},"rate":{"up_peak":300000,"up_sustained":180000},"#,
+            r#""peers":{"count":24,"dtls":18,"new":10,"pattern":0,"stun":20},"#,
+            r#""protocols":{"dtls":18,"stun":20},"rate":{"up_peak":350000,"up_sustained":260000},"#,
             r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
             r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
         );
-        assert_eq!(evaluate_event_json(download.as_bytes()), PASS_JSON);
+        assert_eq!(evaluate_event_json(streaming.as_bytes()), PASS_JSON);
 
-        // Observed window shorter than 20s.
-        let short_win = concat!(
-            r#"{"event_id":"e-8","flow":{"bytes":{"down":1000000,"up":30000000},"#,
-            r#""geo":{"asns":12,"countries":5},"hosts":["video.example.com"],"#,
-            r#""peers":{"count":30,"dtls":24,"new":24,"pattern":0,"stun":28},"#,
-            r#""protocols":{"dtls":24,"stun":28},"rate":{"up_peak":2000000,"up_sustained":1500000},"#,
-            r#""window":{"length_ms":60000,"observed_ms":15000,"trigger":"window"}},"#,
+        // Slow trickle below 250_000 B/s must Pass even when bytes_up >= 8 MiB.
+        let trickle = concat!(
+            r#"{"event_id":"e-trickle","flow":{"bytes":{"down":1000000,"up":10000000},"#,
+            r#""geo":{"asns":6,"countries":3},"hosts":["video.example.com"],"#,
+            r#""peers":{"count":16,"dtls":10,"new":6,"pattern":0,"stun":12},"#,
+            r#""protocols":{"dtls":10,"stun":12},"rate":{"up_peak":300000,"up_sustained":200000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
             r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
         );
-        assert_eq!(evaluate_event_json(short_win.as_bytes()), PASS_JSON);
+        assert_eq!(evaluate_event_json(trickle.as_bytes()), PASS_JSON);
+    }
 
-        // No local GeoIP/ASN database (`flow.geo` absent).
+    #[test]
+    fn handles_missing_individual_fields_safely() {
+        // Missing `bytes.down` must NOT default to 0 and trigger Block or Alert.
+        let missing_down = concat!(
+            r#"{"event_id":"e-nodown","flow":{"bytes":{"up":90000000},"#,
+            r#""geo":{"asns":20,"countries":9},"hosts":["video.example.com"],"#,
+            r#""peers":{"count":48,"dtls":40,"new":12,"pattern":0,"stun":45},"#,
+            r#""protocols":{"dtls":40,"stun":45},"rate":{"up_peak":2400000,"up_sustained":1500000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
+        );
+        assert_eq!(evaluate_event_json(missing_down.as_bytes()), PASS_JSON);
+
+        // Missing `rate.up_peak`: when `up_sustained` is below Block floor (600_000)
+        // but above Alert floor (250_000), it must downgrade to Alert (never Block).
+        let missing_peak_alert = concat!(
+            r#"{"event_id":"e-nopeak-a","flow":{"bytes":{"down":2000000,"up":30000000},"#,
+            r#""geo":{"asns":12,"countries":5},"hosts":[],"#,
+            r#""peers":{"count":30,"dtls":24,"new":12,"pattern":0,"stun":28},"#,
+            r#""protocols":{"dtls":24,"stun":28},"rate":{"up_sustained":500000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
+        );
+        assert_eq!(
+            evaluate_event_json(missing_peak_alert.as_bytes()),
+            ALERT_NO_HOST_JSON
+        );
+
+        // Missing `rate.up_peak`: when `up_sustained >= 600_000`, Block still fires.
+        let missing_peak_block = concat!(
+            r#"{"event_id":"e-nopeak-b","flow":{"bytes":{"down":2000000,"up":30000000},"#,
+            r#""geo":{"asns":12,"countries":5},"hosts":[],"#,
+            r#""peers":{"count":30,"dtls":24,"new":12,"pattern":0,"stun":28},"#,
+            r#""protocols":{"dtls":24,"stun":28},"rate":{"up_sustained":650000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
+        );
+        assert_eq!(
+            evaluate_event_json(missing_peak_block.as_bytes()),
+            BLOCK_NO_HOST_JSON
+        );
+
+        // Missing `peers.new` must not trigger Block (downgrades to Alert).
+        let missing_new = concat!(
+            r#"{"event_id":"e-nonew","flow":{"bytes":{"down":2000000,"up":30000000},"#,
+            r#""geo":{"asns":12,"countries":5},"hosts":[],"#,
+            r#""peers":{"count":30,"dtls":24,"pattern":0,"stun":28},"#,
+            r#""protocols":{"dtls":24,"stun":28},"rate":{"up_peak":2000000,"up_sustained":700000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
+        );
+        assert_eq!(
+            evaluate_event_json(missing_new.as_bytes()),
+            ALERT_NO_HOST_JSON
+        );
+
+        // Missing `flow.geo` (no local ASN database) must Pass.
         let no_geo = concat!(
-            r#"{"event_id":"e-9","flow":{"bytes":{"down":1000000,"up":30000000},"#,
+            r#"{"event_id":"e-nogeo","flow":{"bytes":{"down":1000000,"up":30000000},"#,
             r#""hosts":["video.example.com"],"#,
             r#""peers":{"count":30,"dtls":24,"new":24,"pattern":0,"stun":28},"#,
             r#""protocols":{"dtls":24,"stun":28},"rate":{"up_peak":2000000,"up_sustained":1500000},"#,
@@ -767,17 +958,41 @@ mod tests {
     }
 
     #[test]
-    fn passes_non_browser_and_malformed_inputs() {
-        let non_browser = concat!(
-            r#"{"event_id":"e-10","flow":{"bytes":{"down":1000000,"up":90000000},"#,
+    fn rejects_duplicate_json_keys_and_malformed_inputs() {
+        // Duplicate key inside `bytes`.
+        let dup_bytes = concat!(
+            r#"{"event_id":"e-dup1","flow":{"bytes":{"down":1000,"up":90000000,"up":90000000},"#,
             r#""geo":{"asns":20,"countries":9},"hosts":[],"#,
             r#""peers":{"count":48,"dtls":40,"new":12,"pattern":0,"stun":45},"#,
             r#""protocols":{"dtls":40,"stun":45},"rate":{"up_peak":2400000,"up_sustained":1500000},"#,
             r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
-            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"name":"torrent"}}"#
+            r#""kind":"flow_behavior","now_ms":1800000000000,"process":{"category":"browser"}}"#
         );
-        assert_eq!(evaluate_event_json(non_browser.as_bytes()), PASS_JSON);
+        assert_eq!(evaluate_event_json(dup_bytes.as_bytes()), PASS_JSON);
 
+        // Duplicate top-level key (`kind`).
+        let dup_root = concat!(
+            r#"{"kind":"connection","kind":"flow_behavior","flow":{"bytes":{"down":1000,"up":90000000},"#,
+            r#""geo":{"asns":20,"countries":9},"hosts":[],"#,
+            r#""peers":{"count":48,"dtls":40,"new":12,"pattern":0,"stun":45},"#,
+            r#""rate":{"up_peak":2400000,"up_sustained":1500000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""process":{"category":"browser"}}"#
+        );
+        assert_eq!(evaluate_event_json(dup_root.as_bytes()), PASS_JSON);
+
+        // Duplicate unknown key inside a known object.
+        let dup_unknown = concat!(
+            r#"{"x":1,"x":2,"flow":{"bytes":{"down":1000,"up":90000000},"#,
+            r#""geo":{"asns":20,"countries":9},"hosts":[],"#,
+            r#""peers":{"count":48,"dtls":40,"new":12,"pattern":0,"stun":45},"#,
+            r#""rate":{"up_peak":2400000,"up_sustained":1500000},"#,
+            r#""window":{"length_ms":60000,"observed_ms":60000,"trigger":"window"}},"#,
+            r#""kind":"flow_behavior","process":{"category":"browser"}}"#
+        );
+        assert_eq!(evaluate_event_json(dup_unknown.as_bytes()), PASS_JSON);
+
+        // Non-browser process & malformed payloads.
         for bad in [
             b"" as &[u8],
             b"{",

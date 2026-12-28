@@ -1,9 +1,9 @@
 name: Build and Publish Unsigned Official Module Candidates
 
 # Source-only reproducible double-build pipeline (ZERO signing keys in CI).
-# - push to `main`: verify-only (runs builder-a + builder-b and asserts byte-for-byte parity)
-# - push tag `v*`: verifies parity and creates an unsigned GitHub Release candidate
-# - workflow_dispatch: builds selected module and optionally publishes an unsigned Release
+# - push to `main`: verify-only (runs host tests + builder-a + builder-b + determinism verify)
+# - push tag `v*`: runs tests + double-build + verify, then publishes an unsigned GitHub Release
+# - workflow_dispatch: runs tests + double-build + verify; publishes ONLY when `publish_release == true`
 
 on:
   push:
@@ -24,7 +24,7 @@ on:
         default: false
         type: boolean
       release_tag:
-        description: "Optional GitHub Release tag when publish_release is true (defaults to candidate-<module>-<short-sha>)"
+        description: "Optional semver Release tag when publish_release is true (e.g. v1.0.0-rc.1)"
         required: false
         default: ""
         type: string
@@ -32,11 +32,46 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: official-modules-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  test:
+    name: Unit Tests & POSIX Script Check (rust:1.95.0-slim-bookworm)
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.95.0-slim-bookworm
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      MODULE_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Run POSIX /bin/sh syntax check and offline locked Rust unit tests
+        run: |
+          set -euo pipefail
+          if ! [[ "${MODULE_ID}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
+            echo "error: invalid MODULE_ID '${MODULE_ID}'" >&2
+            exit 1
+          fi
+          /bin/sh -n scripts/build-module.sh
+          cargo test \
+            --manifest-path "modules/${MODULE_ID}/Cargo.toml" \
+            --locked \
+            --offline
+
   builder-a:
     name: Builder A (rust:1.95.0-slim-bookworm)
     runs-on: ubuntu-latest
@@ -44,13 +79,18 @@ jobs:
       image: rust:1.95.0-slim-bookworm
     permissions:
       contents: read
+    defaults:
+      run:
+        shell: bash
     env:
       MODULE_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
       WORK_DIR: /tmp/work-builder-a
       CARGO_TARGET_DIR: /tmp/work-builder-a/target
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install python3 and wasm32 target
         run: |
@@ -68,12 +108,12 @@ jobs:
             exit 1
           fi
           mkdir -p out/builder-a
-          bash scripts/build-module.sh \
+          /bin/sh scripts/build-module.sh \
             --module "${MODULE_ID}" \
             --out out/builder-a
 
       - name: Upload Builder A unsigned artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: builder-a-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
           path: |
@@ -89,13 +129,18 @@ jobs:
       image: rust:1.95.0-slim-bookworm
     permissions:
       contents: read
+    defaults:
+      run:
+        shell: bash
     env:
       MODULE_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
       WORK_DIR: /tmp/work-builder-b
       CARGO_TARGET_DIR: /tmp/work-builder-b/target
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install python3 and wasm32 target
         run: |
@@ -113,12 +158,12 @@ jobs:
             exit 1
           fi
           mkdir -p out/builder-b
-          bash scripts/build-module.sh \
+          /bin/sh scripts/build-module.sh \
             --module "${MODULE_ID}" \
             --out out/builder-b
 
       - name: Upload Builder B unsigned artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: builder-b-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
           path: |
@@ -127,30 +172,37 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  verify-and-publish:
-    name: Verify Double-Build Determinism & Publish Unsigned Candidate
+  verify:
+    name: Verify Double-Build Determinism & Emit Candidate
     needs:
       - builder-a
       - builder-b
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      builder_a_sha256: ${{ steps.verify.outputs.builder_a_sha256 }}
+      builder_b_sha256: ${{ steps.verify.outputs.builder_b_sha256 }}
+      module_version: ${{ steps.verify.outputs.module_version }}
     env:
       MODULE_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
-      PUBLISH_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
-      INPUT_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Download Builder A artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: builder-a-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
           path: artifacts/builder-a
 
       - name: Download Builder B artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: builder-b-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
           path: artifacts/builder-b
@@ -192,7 +244,7 @@ jobs:
           cp "${ZIP_A}" "dist/${MODULE_ID}.zip"
           cp "${TOML_A}" "dist/module.toml"
 
-          bash scripts/build-module.sh \
+          /bin/sh scripts/build-module.sh \
             --emit-candidate-only \
             --module "${MODULE_ID}" \
             --out dist \
@@ -202,13 +254,20 @@ jobs:
             --builder-a-sha256 "${SHA_A}" \
             --builder-b-sha256 "${SHA_B}"
 
+          MODULE_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "dist/${MODULE_ID}-candidate.json")"
+          if ! [[ "${MODULE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: unexpected module version '${MODULE_VERSION}'" >&2
+            exit 1
+          fi
+
           {
             echo "builder_a_sha256=${SHA_A}"
             echo "builder_b_sha256=${SHA_B}"
+            echo "module_version=${MODULE_VERSION}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Upload verified unsigned candidate bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: verified-candidate-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
           path: |
@@ -218,24 +277,108 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish unsigned GitHub Release candidate
-        if: env.PUBLISH_RELEASE == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BUILDER_A_SHA256: ${{ steps.verify.outputs.builder_a_sha256 }}
-          BUILDER_B_SHA256: ${{ steps.verify.outputs.builder_b_sha256 }}
+  publish:
+    name: Publish Unsigned GitHub Release Candidate
+    needs:
+      - test
+      - verify
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      MODULE_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+      INPUT_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
+      BUILDER_A_SHA256: ${{ needs.verify.outputs.builder_a_sha256 }}
+      BUILDER_B_SHA256: ${{ needs.verify.outputs.builder_b_sha256 }}
+      MODULE_VERSION: ${{ needs.verify.outputs.module_version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      # Security boundary: publish NEVER checks out the repo or runs repo scripts;
+      # it downloads ONLY the verified candidate artifact emitted by `verify`.
+      - name: Download verified unsigned candidate bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: verified-candidate-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+          path: dist
+
+      - name: Verify downloaded candidate and publish unsigned GitHub Release
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if ! [[ "${MODULE_ID}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
+            echo "error: invalid MODULE_ID '${MODULE_ID}'" >&2
+            exit 1
+          fi
+          if ! [[ "${BUILDER_A_SHA256}" =~ ^[0-9a-f]{64}$ ]] || [ "${BUILDER_A_SHA256}" != "${BUILDER_B_SHA256}" ]; then
+            echo "error: invalid or mismatched builder digests" >&2
+            exit 1
+          fi
+
+          ZIP_PATH="dist/${MODULE_ID}.zip"
+          TOML_PATH="dist/module.toml"
+          CAND_PATH="dist/${MODULE_ID}-candidate.json"
+          ACTUAL_SHA="$(sha256sum "${ZIP_PATH}" | awk '{print $1}')"
+          if [ "${ACTUAL_SHA}" != "${BUILDER_A_SHA256}" ]; then
+            echo "error: downloaded artifact SHA-256 ${ACTUAL_SHA} != verified ${BUILDER_A_SHA256}" >&2
+            exit 1
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
           elif [ -n "${INPUT_RELEASE_TAG}" ]; then
-            if ! [[ "${INPUT_RELEASE_TAG}" =~ ^[A-Za-z0-9._-]{1,100}$ ]]; then
-              echo "error: invalid release_tag '${INPUT_RELEASE_TAG}'" >&2
-              exit 1
-            fi
             RELEASE_TAG="${INPUT_RELEASE_TAG}"
           else
-            RELEASE_TAG="candidate-${MODULE_ID}-${GITHUB_SHA:0:12}"
+            RELEASE_TAG="v${MODULE_VERSION}-rc.${GITHUB_SHA:0:12}"
+          fi
+
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$'
+          if ! [[ "${RELEASE_TAG}" =~ ${TAG_REGEX} ]]; then
+            echo "error: release tag '${RELEASE_TAG}' must match ${TAG_REGEX}" >&2
+            exit 1
+          fi
+
+          # If the tag already exists remotely, verify it peels to this exact GITHUB_SHA.
+          TAG_VERIFIED=0
+          if REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" 2>/dev/null)"; then
+            REF_TYPE="$(printf '%s' "${REF_JSON}" | jq -r '.object.type')"
+            REF_SHA="$(printf '%s' "${REF_JSON}" | jq -r '.object.sha')"
+            while [ "${REF_TYPE}" = "tag" ]; do
+              TAG_OBJ="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${REF_SHA}")"
+              REF_TYPE="$(printf '%s' "${TAG_OBJ}" | jq -r '.object.type')"
+              REF_SHA="$(printf '%s' "${TAG_OBJ}" | jq -r '.object.sha')"
+            done
+            if [ "${REF_TYPE}" != "commit" ]; then
+              echo "error: unexpected git tag target type '${REF_TYPE}'" >&2
+              exit 1
+            fi
+            if [ "${REF_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "error: existing tag '${RELEASE_TAG}' points to ${REF_SHA}, refusing to publish for ${GITHUB_SHA}" >&2
+              exit 1
+            fi
+            TAG_VERIFIED=1
+          fi
+
+          # Refuse to overwrite existing release assets (NEVER use --clobber).
+          if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" 2>/dev/null)"; then
+            if [ "${TAG_VERIFIED}" -ne 1 ]; then
+              echo "error: release '${RELEASE_TAG}' exists without a verified matching tag commit" >&2
+              exit 1
+            fi
+            EXISTING_ASSETS="$(printf '%s' "${REL_JSON}" | jq -r '.assets[].name')"
+            for asset in "${MODULE_ID}.zip" "module.toml" "${MODULE_ID}-candidate.json"; do
+              if printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq -- "${asset}"; then
+                echo "error: release '${RELEASE_TAG}' already has asset '${asset}'; refusing to overwrite" >&2
+                exit 1
+              fi
+            done
+            gh release upload "${RELEASE_TAG}" \
+              "${ZIP_PATH}" \
+              "${TOML_PATH}" \
+              "${CAND_PATH}"
+            exit 0
           fi
 
           NOTES_FILE="$(mktemp)"
@@ -251,23 +394,15 @@ jobs:
           > Publishing to \`https://shirabe.de/official-modules/index.toml\` requires independent \`netcup\` \`--network=none\` rebuild verification, human review in the Local Mac Approval Workbench, and isolated offline \`kirika-sign\` prehashed Ed25519 minisign (\`ED\`) signing.
           EOF
 
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" \
-              "dist/${MODULE_ID}.zip" \
-              "dist/module.toml" \
-              "dist/${MODULE_ID}-candidate.json" \
-              --clobber
-          else
-            EXTRA_ARGS=(--target "${GITHUB_SHA}")
-            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-              EXTRA_ARGS=(--verify-tag)
-            fi
-            gh release create "${RELEASE_TAG}" \
-              "dist/${MODULE_ID}.zip" \
-              "dist/module.toml" \
-              "dist/${MODULE_ID}-candidate.json" \
-              "${EXTRA_ARGS[@]}" \
-              --title "Unsigned Candidate: ${MODULE_ID} (${RELEASE_TAG})" \
-              --notes-file "${NOTES_FILE}"
+          EXTRA_ARGS=(--target "${GITHUB_SHA}")
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXTRA_ARGS=(--verify-tag)
           fi
+          gh release create "${RELEASE_TAG}" \
+            "${ZIP_PATH}" \
+            "${TOML_PATH}" \
+            "${CAND_PATH}" \
+            "${EXTRA_ARGS[@]}" \
+            --title "Unsigned Candidate: ${MODULE_ID} (${RELEASE_TAG})" \
+            --notes-file "${NOTES_FILE}"
           rm -f "${NOTES_FILE}"

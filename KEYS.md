@@ -2,6 +2,8 @@
 
 This document publishes the **public** cryptographic trust anchors used by Kirika / Shirabe to authenticate the Official Modules repository at `https://shirabe.de/official-modules/index.toml`.
 
+> **Activation notice:** The built-in Official Modules repository slot activates starting in **Kirika / Shirabe `0.3.3`** (`min-core = "0.3.3"`). Earlier versions do not ship this slot or execute `flow_behavior` Charms from modules.
+>
 > **Security notice:** Only public keys and public TLS SPKI hashes appear in this repository. Private signing keys are stored exclusively inside the isolated offline `kirika-sign` environment (`PrivateNetwork=yes`) and are never present on GitHub, in CI runners, or on public edge servers.
 
 ---

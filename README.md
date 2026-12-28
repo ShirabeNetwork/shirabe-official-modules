@@ -4,6 +4,7 @@ Public, source-only repository for official Kirika / Shirabe modules and `flow_b
 
 - **Public source repository:** `https://github.com/ShirabeNetwork/shirabe-official-modules`
 - **Signed catalog origin:** `https://shirabe.de/official-modules/index.toml`
+- **Minimum Kirika / Shirabe Core version:** `0.3.3` (when the built-in Official Modules repository slot activates)
 - **Public signing keys & TLS SPKI pins:** [KEYS.md](KEYS.md)
 
 ---
@@ -15,25 +16,26 @@ This repository contains **source code and build metadata only** — never prebu
 Every official module reaches `https://shirabe.de/official-modules/` through a five-stage verification and signing pipeline:
 
 1. **Public Source Audit (`ShirabeNetwork/shirabe-official-modules`)**
-   - Every module is pure source code with zero external Rust crate dependencies (`[dependencies]` empty), allowing fully offline compilation with `--network=none`.
+   - Every module is pure source code with zero external Rust crate dependencies (`[dependencies]` empty) and a committed `Cargo.lock`, allowing fully offline `--locked --offline` compilation with `--network=none`.
    - Every Charm embeds its `kirika-charm` TOML manifest directly as a single WASM custom section and uses only Kirika's pure-compute host ABI (`env::{guard_read_input, guard_write_output, guard_abort}` — zero WASI, zero network, zero filesystem).
 
 2. **Dual Independent CI Reproducible Builds (GitHub Actions)**
-   - [`.github/workflows/build-and-publish-candidates.yml`](.github/workflows/build-and-publish-candidates.yml) compiles each module inside two completely independent, pinned `rust:1.95.0-slim-bookworm` builder jobs (`builder-a` and `builder-b`) using different scratch paths.
-   - `verify-and-publish` verifies byte-for-byte determinism (`sha256(builder_a) == sha256(builder_b)`) before publishing an **unsigned** GitHub Release candidate (`<module_id>.zip`, `module.toml`, and `<module_id>-candidate.json`).
+   - [`.github/workflows/build-and-publish-candidates.yml`](.github/workflows/build-and-publish-candidates.yml) runs read-only host unit tests (`test`) and compiles each module inside two independent, pinned `rust:1.95.0-slim-bookworm` builder jobs (`builder-a` and `builder-b`) using different scratch paths.
+   - Read-only `verify` asserts byte-for-byte determinism (`sha256(builder_a) == sha256(builder_b)`) and emits the verified unsigned candidate artifact (`<module_id>.zip`, `module.toml`, `<module_id>-candidate.json`).
+   - An isolated `publish` job (the only job with `contents: write`, never checking out or running repository scripts) publishes the verified unsigned candidate assets to a GitHub Release on `v*` tags or explicit `workflow_dispatch` with `publish_release=true`.
    - GitHub Actions holds **zero signing keys**.
 
 3. **Independent Offline Rebuild Verification (`netcup`)**
-   - The `netcup` verification host checks out the exact 40-character Git commit SHA from `candidate.json` and independently rebuilds the module inside an offline Docker container (`--network=none`, repository mounted read-only at `/src:ro`, output at `/out:rw`, `CARGO_TARGET_DIR=/work/target`, `HOME=/tmp`) running the exact same [`scripts/build-module.sh`](scripts/build-module.sh).
+   - The `netcup` verification host downloads the exact pinned 40-character Git commit archive from `github.com` and independently rebuilds the module inside a zero-network, read-only, non-root (`65532:65532`), capability-dropped Docker container (`--read-only --network=none --cap-drop=ALL --security-opt=no-new-privileges:true`) invoking `/bin/sh /src/scripts/build-module.sh --module <id> --out /out`.
    - Unprivileged candidate ingestion (`official-modules-fetch`, zero signing keys) validates the exact commit SHA, double-build hash parity, Kirika `module_repo` schema rules, and banned-source-file exclusion inside `.zip` archives before staging an immutable candidate and exporting a sanitized read-only snapshot (`official-modules-snapshot/1`).
 
 4. **Human Approval (Local Mac Approval Workbench)**
-   - A maintainer inspects the source diff, capability summary, double-build proof, and independent offline rebuild result in the Local Mac Approval Workbench.
+   - A maintainer inspects the source diff, capability summary, double-build proof, and independent offline rebuild attestation in the Local Mac Approval Workbench.
    - Approval emits a cryptographically signed, single-use, time-bounded operator decision envelope (`official-module-decision/1`).
 
 5. **Isolated Offline Signing (`kirika-sign`, `PrivateNetwork=yes`)**
    - The offline `kirika-sign` service has **zero auto-signing** of unapproved builds and runs with `PrivateNetwork=yes`.
-   - It independently re-verifies the operator decision signature, candidate hash (`candidate_sha256`), `<= 1h` freshness, single-use nonce ledger, staged candidate integrity, and signing key role disjointness.
+   - It independently re-verifies the operator decision signature, candidate hash (`candidate_sha256`), `<= 1h` freshness, single-use nonce ledger, independent offline rebuild attestation, and signing key role disjointness.
    - Artifacts (`<module_id>.zip`, `module.toml`) and the canonical `format = 1` `index.toml` are signed with **prehashed Ed25519 minisign (`ED`)** and self-verified before atomic publication to `https://shirabe.de/official-modules/`.
 
 ---
@@ -49,13 +51,14 @@ Every official module reaches `https://shirabe.de/official-modules/` through a f
 ├── README.md
 ├── modules/
 │   └── browser-p2p-guard/                 # Official FlowBehavior WASM Charm (v1.0.0)
-│       ├── Cargo.toml                     # Edition 2024, zero third-party dependencies
+│       ├── Cargo.lock                     # Locked v4 manifest (zero external dependencies)
+│       ├── Cargo.toml                     # Edition 2024, Apache-2.0, zero third-party dependencies
 │       ├── charm-manifest.toml            # Embedded `kirika-charm` WASM custom section
 │       ├── catalog-meta.json              # 6-locale catalog & candidate metadata
 │       ├── module.toml.in                 # Module manifest template (`@WASM_SHA256@`)
 │       └── src/lib.rs                     # `#![no_std]` WASM Charm & unit tests
 └── scripts/
-    └── build-module.sh                    # Deterministic builder (CI & `--network=none` Docker)
+    └── build-module.sh                    # POSIX `/bin/sh` deterministic builder (CI & Docker)
 ```
 
 ---
@@ -64,33 +67,53 @@ Every official module reaches `https://shirabe.de/official-modules/` through a f
 
 | Module ID | Version | Kind | Min Core | Summary |
 | --- | --- | --- | --- | --- |
-| [`browser-p2p-guard`](modules/browser-p2p-guard/) | `1.0.0` | `module-bundle` (`flow_behavior` WASM Charm) | `0.3.3` | Detects and blocks browser-based WebRTC/P2P background upload swarms (pCDN) while permitting normal browsing and video calls. |
+| [`browser-p2p-guard`](modules/browser-p2p-guard/) | `1.0.0` | `module-bundle` (`flow_behavior` WASM Charm) | `0.3.3` | Conservatively detects and blocks sustained, asymmetric multi-ASN browser WebRTC/P2P background upload swarms (pCDN) using peer-fanout and upload-ratio heuristics. |
 
 ---
 
 ## Independent Local Reproduction
 
-Anyone can independently reproduce the exact `.zip` bundle and `module.toml` from a checked-out commit using the pinned Rust toolchain image with networking disabled:
+Anyone can independently reproduce the exact `.zip` bundle and `module.toml` from a checked-out commit using the exact same read-only, non-root (`65532:65532`), zero-network Docker sandbox used on `netcup`:
 
 ```bash
-# 1. Build a local offline image with rust 1.95.0, wasm32-unknown-unknown, and python3
-docker build -t shirabe-module-builder:1.95.0 - <<'EOF'
+# 1. Build the pinned offline builder image (matching netcup's Dockerfile.builder)
+docker build -t shirabe-official-modules-builder:1.95.0 - <<'EOF'
 FROM rust:1.95.0-slim-bookworm
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    SOURCE_DATE_EPOCH=1700000000 \
+    HOME=/tmp \
+    CARGO_TARGET_DIR=/work/target \
+    PYTHONHASHSEED=0
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/* \
- && rustup target add wasm32-unknown-unknown
+ && rustup target add wasm32-unknown-unknown \
+ && groupadd --gid 65532 builder \
+ && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin builder \
+ && chmod -R a+rX /usr/local/cargo /usr/local/rustup \
+ && mkdir -p /src /out /work \
+ && chown 65532:65532 /out /work
+WORKDIR /work
+USER 65532:65532
 EOF
 
-# 2. Rebuild strictly offline with the repository mounted read-only
+# 2. Rebuild strictly offline in a read-only, capability-dropped, non-root container
 mkdir -p /tmp/om-repro-out
-docker run --rm --network=none \
+chmod 0777 /tmp/om-repro-out
+docker run --rm --read-only --network=none \
+  --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --pids-limit=256 --memory=2g --cpus=2 \
+  --user 65532:65532 \
+  --tmpfs /tmp:rw,noexec,nosuid,size=512m \
+  --tmpfs /work:rw,nosuid,size=1g \
+  -e HOME=/tmp \
+  -e CARGO_TARGET_DIR=/work/target \
+  -e SOURCE_DATE_EPOCH=1700000000 \
   -v "$PWD:/src:ro" \
   -v "/tmp/om-repro-out:/out:rw" \
-  -e CARGO_TARGET_DIR=/tmp/target \
-  -e HOME=/tmp \
-  shirabe-module-builder:1.95.0 \
-  bash /src/scripts/build-module.sh \
+  shirabe-official-modules-builder:1.95.0 \
+  /bin/sh /src/scripts/build-module.sh \
     --module browser-p2p-guard \
     --out /out
 

@@ -1,29 +1,32 @@
-#!/usr/bin/env bash
-# Deterministic, offline-capable Official Module builder for Shirabe / Kirika.
+#!/bin/sh
+# Deterministic, POSIX `/bin/sh`-compatible, offline-capable Official Module builder.
 #
 # Runs identically inside:
 #   - GitHub Actions dual builders (`builder-a` and `builder-b`, pinned `rust:1.95.0-slim-bookworm`)
-#   - `netcup` independent `--network=none` Docker verification container (`/src:ro`, `/out:rw`)
+#   - `netcup` independent `--network=none --read-only --user 65532:65532` Docker verifier
+#     (`/bin/sh /src/scripts/build-module.sh --module <id> --out /out`)
 #
 # Never writes inside the source repository (`/src` may be mounted read-only).
 # Prints `ARTIFACT_SHA256=<hex>` and `WASM_SHA256=<hex>` cleanly to stdout.
 
-set -euo pipefail
+set -eu
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/build-module.sh \
+  /bin/sh scripts/build-module.sh \
     --module <module_id> \
     --out <out_dir> \
-    [--commit <40-hex>] \
+    [--commit <40-hex> --builder-a-sha256 <64-hex> --builder-b-sha256 <64-hex>] \
     [--workflow <name>] \
     [--run-id <id>] \
-    [--builder-a-sha256 <64-hex>] \
-    [--builder-b-sha256 <64-hex>] \
     [--emit-candidate-only]
 EOF
   exit 2
+}
+
+match_ere() {
+  printf '%s\n' "$1" | grep -Eq -- "$2"
 }
 
 MODULE_ID=""
@@ -35,40 +38,40 @@ BUILDER_A_SHA256=""
 BUILDER_B_SHA256=""
 EMIT_CANDIDATE_ONLY=0
 
-while [ $# -gt 0 ]; do
+while [ "$#" -gt 0 ]; do
   case "$1" in
     --module)
-      [ $# -ge 2 ] || usage
+      [ "$#" -ge 2 ] || usage
       MODULE_ID="$2"
       shift 2
       ;;
     --out)
-      [ $# -ge 2 ] || usage
+      [ "$#" -ge 2 ] || usage
       OUT_DIR="$2"
       shift 2
       ;;
     --commit)
-      [ $# -ge 2 ] || usage
+      [ "$#" -ge 2 ] || usage
       COMMIT_SHA="$2"
       shift 2
       ;;
     --workflow)
-      [ $# -ge 2 ] || usage
+      [ "$#" -ge 2 ] || usage
       CI_WORKFLOW="$2"
       shift 2
       ;;
     --run-id)
-      [ $# -ge 2 ] || usage
+      [ "$#" -ge 2 ] || usage
       CI_RUN_ID="$2"
       shift 2
       ;;
     --builder-a-sha256)
-      [ $# -ge 2 ] || usage
+      [ "$#" -ge 2 ] || usage
       BUILDER_A_SHA256="$2"
       shift 2
       ;;
     --builder-b-sha256)
-      [ $# -ge 2 ] || usage
+      [ "$#" -ge 2 ] || usage
       BUILDER_B_SHA256="$2"
       shift 2
       ;;
@@ -80,48 +83,66 @@ while [ $# -gt 0 ]; do
       usage
       ;;
     *)
-      echo "error: unknown argument: $1" >&2
+      printf 'error: unknown argument: %s\n' "$1" >&2
       usage
       ;;
   esac
 done
 
-[ -n "${MODULE_ID}" ] || { echo "error: --module is required" >&2; usage; }
-[ -n "${OUT_DIR}" ] || { echo "error: --out is required" >&2; usage; }
+if [ -z "${MODULE_ID}" ]; then
+  printf 'error: --module is required\n' >&2
+  usage
+fi
+if [ -z "${OUT_DIR}" ]; then
+  printf 'error: --out is required\n' >&2
+  usage
+fi
 
-if ! [[ "${MODULE_ID}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
-  echo "error: invalid module id '${MODULE_ID}'" >&2
+if ! match_ere "${MODULE_ID}" '^[a-z0-9][a-z0-9._-]{0,63}$'; then
+  printf 'error: invalid module id "%s"\n' "${MODULE_ID}" >&2
   exit 1
 fi
 
-if [ -n "${COMMIT_SHA}" ] && ! [[ "${COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "error: --commit must be an exact 40-char lowercase hex SHA" >&2
+if [ "${EMIT_CANDIDATE_ONLY}" -eq 1 ] && [ -z "${COMMIT_SHA}" ]; then
+  printf 'error: --emit-candidate-only requires --commit, --builder-a-sha256, and --builder-b-sha256\n' >&2
   exit 1
 fi
 
-if [ -n "${BUILDER_A_SHA256}" ] || [ -n "${BUILDER_B_SHA256}" ]; then
-  if ! [[ "${BUILDER_A_SHA256}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${BUILDER_B_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "error: both --builder-a-sha256 and --builder-b-sha256 must be 64 lowercase hex chars" >&2
+if [ -n "${COMMIT_SHA}" ]; then
+  if ! match_ere "${COMMIT_SHA}" '^[0-9a-f]{40}$'; then
+    printf 'error: --commit must be an exact 40-char lowercase hex SHA\n' >&2
+    exit 1
+  fi
+  # Fail closed: never emit a candidate.json without verified double-build proofs.
+  if [ -z "${BUILDER_A_SHA256}" ] || [ -z "${BUILDER_B_SHA256}" ]; then
+    printf 'error: --commit requires both --builder-a-sha256 and --builder-b-sha256\n' >&2
     exit 1
   fi
 fi
 
-command -v python3 >/dev/null 2>&1 || {
-  echo "error: python3 (3.11+ with tomllib) is required" >&2
-  exit 1
-}
+if [ -n "${BUILDER_A_SHA256}" ] || [ -n "${BUILDER_B_SHA256}" ]; then
+  if ! match_ere "${BUILDER_A_SHA256}" '^[0-9a-f]{64}$' || ! match_ere "${BUILDER_B_SHA256}" '^[0-9a-f]{64}$'; then
+    printf 'error: both --builder-a-sha256 and --builder-b-sha256 must be 64 lowercase hex chars\n' >&2
+    exit 1
+  fi
+fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if ! command -v python3 >/dev/null 2>&1; then
+  printf 'error: python3 (3.11+ with tomllib) is required\n' >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
 MODULE_SRC_DIR="${REPO_ROOT}/modules/${MODULE_ID}"
 
 if [ ! -d "${MODULE_SRC_DIR}" ]; then
-  echo "error: module directory not found: ${MODULE_SRC_DIR}" >&2
+  printf 'error: module directory not found: %s\n' "${MODULE_SRC_DIR}" >&2
   exit 1
 fi
 
 mkdir -p "${OUT_DIR}"
-OUT_DIR_ABS="$(cd "${OUT_DIR}" && pwd)"
+OUT_DIR_ABS="$(CDPATH= cd -- "${OUT_DIR}" && pwd)"
 
 WASM_BUILT_PATH=""
 CLEANUP_DIR=""
@@ -132,25 +153,37 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ "${EMIT_CANDIDATE_ONLY}" -eq 0 ]; then
-  command -v cargo >/dev/null 2>&1 || {
-    echo "error: cargo is required" >&2
-    exit 1
-  }
+export PYTHONHASHSEED=0
 
-  # Create a writable scratch directory without ever modifying REPO_ROOT (`/src` may be `:ro`).
+if [ "${EMIT_CANDIDATE_ONLY}" -eq 0 ]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    printf 'error: cargo is required\n' >&2
+    exit 1
+  fi
+
+  # Prefer WORK_DIR -> writable /work (exec tmpfs in netcup Docker) -> TMPDIR/tmp.
   if [ -n "${WORK_DIR:-}" ]; then
     mkdir -p "${WORK_DIR}"
-    WORK_ROOT="$(mktemp -d "${WORK_DIR%/}/om-build-XXXXXX")"
+    WORK_PARENT="${WORK_DIR%/}"
+  elif [ -d /work ] && [ -w /work ]; then
+    WORK_PARENT="/work"
   else
-    WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/om-build-XXXXXX")"
+    WORK_PARENT="${TMPDIR:-/tmp}"
+    WORK_PARENT="${WORK_PARENT%/}"
   fi
+
+  WORK_ROOT="$(mktemp -d "${WORK_PARENT}/om-build-XXXXXX")"
   CLEANUP_DIR="${WORK_ROOT}"
 
   BUILD_SRC="${WORK_ROOT}/src"
   mkdir -p "${BUILD_SRC}"
   cp -R "${MODULE_SRC_DIR}/." "${BUILD_SRC}/"
   chmod -R u+w "${BUILD_SRC}"
+
+  if [ ! -f "${BUILD_SRC}/Cargo.lock" ]; then
+    printf 'error: committed Cargo.lock is required for --locked offline builds\n' >&2
+    exit 1
+  fi
 
   # Ensure Cargo.toml has zero third-party dependencies before invoking offline build.
   python3 - "${BUILD_SRC}/Cargo.toml" <<'PY'
@@ -166,7 +199,9 @@ for section in ("dev-dependencies", "build-dependencies"):
         sys.exit(f"error: [{section}] must be empty for offline reproducible builds")
 for target_cfg in (doc.get("target") or {}).values():
     if isinstance(target_cfg, dict) and (
-        target_cfg.get("dependencies") or target_cfg.get("dev-dependencies") or target_cfg.get("build-dependencies")
+        target_cfg.get("dependencies")
+        or target_cfg.get("dev-dependencies")
+        or target_cfg.get("build-dependencies")
     ):
         sys.exit("error: target-specific dependencies are forbidden in official modules")
 PY
@@ -195,17 +230,18 @@ PY
   export CARGO_HOME="${EFFECTIVE_CARGO_HOME}"
   export RUSTFLAGS="${REMAP_FLAGS} -C debuginfo=0"
 
-  echo "[build-module] building '${MODULE_ID}' offline for wasm32-unknown-unknown..." >&2
+  printf '[build-module] building "%s" offline (--locked) for wasm32-unknown-unknown...\n' "${MODULE_ID}" >&2
   cargo build \
     --manifest-path "${BUILD_SRC}/Cargo.toml" \
+    --locked \
     --offline \
     --release \
     --target wasm32-unknown-unknown >&2
 
-  CRATE_LIB_NAME="${MODULE_ID//-/_}"
+  CRATE_LIB_NAME="$(printf '%s' "${MODULE_ID}" | tr '-' '_')"
   WASM_BUILT_PATH="${TARGET_DIR}/wasm32-unknown-unknown/release/${CRATE_LIB_NAME}.wasm"
   if [ ! -f "${WASM_BUILT_PATH}" ]; then
-    echo "error: expected compiled wasm binary not found at ${WASM_BUILT_PATH}" >&2
+    printf 'error: expected compiled wasm binary not found at %s\n' "${WASM_BUILT_PATH}" >&2
     exit 1
   fi
 fi
@@ -306,7 +342,6 @@ def verify_charm_wasm(wasm_bytes: bytes, expected_manifest: bytes) -> None:
                         "'kirika-charm' custom section payload does not match charm-manifest.toml byte-for-byte"
                     )
         elif sec_id == 2:
-            # Import section: pure-compute Charms may import ONLY allowed `env` functions.
             count, p = read_uleb128_u32(payload, 0)
             for _ in range(count):
                 mod_name, p = read_wasm_name(payload, p)
@@ -321,11 +356,10 @@ def verify_charm_wasm(wasm_bytes: bytes, expected_manifest: bytes) -> None:
                     raise ValueError(f"forbidden non-function WASM import: env::{field_name} (kind={desc_kind})")
                 if field_name not in ALLOWED_COMPUTE_IMPORTS:
                     raise ValueError(f"forbidden env WASM import: env::{field_name}")
-                _, p = read_uleb128_u32(payload, p)  # type index
+                _, p = read_uleb128_u32(payload, p)
             if p != len(payload):
                 raise ValueError("trailing bytes in WASM import section")
         elif sec_id == 7:
-            # Export section: must export linear `memory` (kind=2) and `scan_package` func (kind=0).
             count, p = read_uleb128_u32(payload, 0)
             for _ in range(count):
                 exp_name, p = read_wasm_name(payload, p)
@@ -333,7 +367,7 @@ def verify_charm_wasm(wasm_bytes: bytes, expected_manifest: bytes) -> None:
                     raise ValueError("truncated export descriptor")
                 exp_kind = payload[p]
                 p += 1
-                _, p = read_uleb128_u32(payload, p)  # index
+                _, p = read_uleb128_u32(payload, p)
                 if exp_name == "memory" and exp_kind == 0x02:
                     saw_memory_export = True
                 elif exp_name == "scan_package" and exp_kind == 0x00:
@@ -410,7 +444,6 @@ def main() -> None:
     emit_only = emit_only_str == "1"
 
     charm_manifest_bytes = (module_src / "charm-manifest.toml").read_bytes()
-    # Validate charm-manifest.toml syntax early.
     charm_manifest_doc = tomllib.loads(charm_manifest_bytes.decode("utf-8"))
     if charm_manifest_doc.get("schema") != 1 or charm_manifest_doc.get("name") != module_id:
         raise ValueError("charm-manifest.toml schema or name mismatch")
@@ -474,6 +507,20 @@ def main() -> None:
     if commit_sha:
         if not COMMIT40_RE.fullmatch(commit_sha):
             raise ValueError("commit must be 40 lowercase hex chars")
+        # Fail closed: require both independent builder digests and assert exact match.
+        if not (SHA256_RE.fullmatch(builder_a_sha) and SHA256_RE.fullmatch(builder_b_sha)):
+            raise ValueError(
+                "emitting candidate.json requires both --builder-a-sha256 and --builder-b-sha256 (64 lowercase hex)"
+            )
+        if not (
+            hmac.compare_digest(builder_a_sha, builder_b_sha)
+            and hmac.compare_digest(builder_a_sha, artifact_sha256)
+        ):
+            raise ValueError(
+                f"double-build determinism check failed: builder_a={builder_a_sha}, "
+                f"builder_b={builder_b_sha}, artifact={artifact_sha256}"
+            )
+
         meta = json.loads((module_src / "catalog-meta.json").read_text("utf-8"))
         if meta.get("id") != module_id:
             raise ValueError(f"catalog-meta.json id {meta.get('id')!r} != {module_id!r}")
@@ -486,39 +533,21 @@ def main() -> None:
         provenance: dict[str, Any] = {
             "source-commit": commit_sha,
             "source-subdir": meta.get("source_subdir", f"modules/{module_id}"),
+            "reproducible-build-digest": hashlib.sha256(
+                f"reproducible-build/1\n{commit_sha}\n{builder_a_sha}\n{builder_b_sha}\n".encode("utf-8")
+            ).hexdigest(),
         }
         if ci_workflow:
             provenance["ci-workflow"] = ci_workflow
         if ci_run_id:
             provenance["ci-run-id"] = ci_run_id
 
-        if builder_a_sha or builder_b_sha:
-            if not (SHA256_RE.fullmatch(builder_a_sha) and SHA256_RE.fullmatch(builder_b_sha)):
-                raise ValueError("builder SHA-256 digests must be 64 lowercase hex chars")
-            if not (
-                hmac.compare_digest(builder_a_sha, builder_b_sha)
-                and hmac.compare_digest(builder_a_sha, artifact_sha256)
-            ):
-                raise ValueError(
-                    f"double-build determinism check failed: builder_a={builder_a_sha}, "
-                    f"builder_b={builder_b_sha}, artifact={artifact_sha256}"
-                )
-            provenance["reproducible-build-digest"] = hashlib.sha256(
-                f"reproducible-build/1\n{commit_sha}\n{builder_a_sha}\n{builder_b_sha}\n".encode("utf-8")
-            ).hexdigest()
-            double_build: dict[str, Any] = {
-                "builder_a_sha256": builder_a_sha,
-                "builder_b_sha256": builder_b_sha,
-                "artifact_sha256": artifact_sha256,
-                "verified": True,
-            }
-        else:
-            double_build = {
-                "builder_a_sha256": None,
-                "builder_b_sha256": None,
-                "artifact_sha256": artifact_sha256,
-                "verified": False,
-            }
+        double_build: dict[str, Any] = {
+            "builder_a_sha256": builder_a_sha,
+            "builder_b_sha256": builder_b_sha,
+            "artifact_sha256": artifact_sha256,
+            "verified": True,
+        }
 
         candidate_id = f"omc-{module_id}-{version}-{commit_sha[:12]}"
         if len(candidate_id) > 96:
