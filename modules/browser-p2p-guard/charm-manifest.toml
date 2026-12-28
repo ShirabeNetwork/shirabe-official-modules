@@ -1,0 +1,17 @@
+schema = 1
+name = "browser-p2p-guard"
+version = "1.0.0"
+kind = "flow_behavior"
+subscribe = ["flow_behavior"]
+prefilter = ["app_category:browser"]
+input = [
+  "flow.window",
+  "flow.peers",
+  "flow.geo",
+  "flow.bytes",
+  "flow.rate",
+  "flow.protocols",
+  "flow.hosts",
+  "process.category",
+]
+category = ["policy"]

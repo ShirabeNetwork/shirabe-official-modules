@@ -1,0 +1,45 @@
+{
+  "author": "Shirabe Network",
+  "capabilities": [
+    "charm.all_sites",
+    "charm.block",
+    "charm.flow_behavior"
+  ],
+  "category": "privacy",
+  "description": "Detects and blocks browser-based WebRTC/P2P background upload swarms (pCDN) while permitting normal browsing and video calls.",
+  "description_l10n": {
+    "de": "Erkennt und blockiert browserbasierte WebRTC/P2P-Hintergrund-Upload-Schwärme (pCDN), während normales Surfen und Videoanrufe erlaubt bleiben.",
+    "en": "Detects and blocks browser-based WebRTC/P2P background upload swarms (pCDN) while permitting normal browsing and video calls.",
+    "es": "Detecta y bloquea enjambres de subida en segundo plano WebRTC/P2P en el navegador (pCDN) mientras permite la navegación normal y las videollamadas.",
+    "fr": "Détecte et bloque les essaims d'envoi en arrière-plan WebRTC/P2P dans le navigateur (pCDN) tout en autorisant la navigation normale et les appels vidéo.",
+    "ru": "Обнаруживает и блокирует фоновые WebRTC/P2P-раздачи в браузере (pCDN), не мешая обычному просмотру страниц и видеозвонкам.",
+    "zh": "检测并拦截浏览器基于 WebRTC/P2P 的后台上传节点行为（pCDN），同时放行正常浏览与视频通话。"
+  },
+  "id": "browser-p2p-guard",
+  "kind": "module-bundle",
+  "min_core": "0.3.3",
+  "mitm_host_count": 0,
+  "name": "Browser P2P Guard",
+  "name_l10n": {
+    "de": "Browser-P2P-Schutz",
+    "en": "Browser P2P Guard",
+    "es": "Protección P2P del navegador",
+    "fr": "Protection P2P du navigateur",
+    "ru": "Защита от P2P-раздачи в браузере",
+    "zh": "浏览器 P2P 后台上传防护"
+  },
+  "rewrite_count": 0,
+  "rule_count": 0,
+  "runtimes": [
+    "wasm"
+  ],
+  "script_count": 0,
+  "source_subdir": "modules/browser-p2p-guard",
+  "tags": [
+    "browser",
+    "p2p",
+    "pcdn",
+    "webrtc"
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,273 @@
+name: Build and Publish Unsigned Official Module Candidates
+
+# Source-only reproducible double-build pipeline (ZERO signing keys in CI).
+# - push to `main`: verify-only (runs builder-a + builder-b and asserts byte-for-byte parity)
+# - push tag `v*`: verifies parity and creates an unsigned GitHub Release candidate
+# - workflow_dispatch: builds selected module and optionally publishes an unsigned Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      module:
+        description: "Module ID under modules/"
+        required: true
+        default: "browser-p2p-guard"
+        type: string
+      publish_release:
+        description: "Publish unsigned candidate assets to a GitHub Release"
+        required: true
+        default: false
+        type: boolean
+      release_tag:
+        description: "Optional GitHub Release tag when publish_release is true (defaults to candidate-<module>-<short-sha>)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: official-modules-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  builder-a:
+    name: Builder A (rust:1.95.0-slim-bookworm)
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.95.0-slim-bookworm
+    permissions:
+      contents: read
+    env:
+      MODULE_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+      WORK_DIR: /tmp/work-builder-a
+      CARGO_TARGET_DIR: /tmp/work-builder-a/target
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install python3 and wasm32 target
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+          rm -rf /var/lib/apt/lists/*
+          rustup target add wasm32-unknown-unknown
+
+      - name: Build module deterministically (Builder A)
+        run: |
+          set -euo pipefail
+          if ! [[ "${MODULE_ID}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
+            echo "error: invalid MODULE_ID '${MODULE_ID}'" >&2
+            exit 1
+          fi
+          mkdir -p out/builder-a
+          bash scripts/build-module.sh \
+            --module "${MODULE_ID}" \
+            --out out/builder-a
+
+      - name: Upload Builder A unsigned artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: builder-a-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+          path: |
+            out/builder-a/*.zip
+            out/builder-a/module.toml
+          if-no-files-found: error
+          retention-days: 7
+
+  builder-b:
+    name: Builder B (rust:1.95.0-slim-bookworm)
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.95.0-slim-bookworm
+    permissions:
+      contents: read
+    env:
+      MODULE_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+      WORK_DIR: /tmp/work-builder-b
+      CARGO_TARGET_DIR: /tmp/work-builder-b/target
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install python3 and wasm32 target
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+          rm -rf /var/lib/apt/lists/*
+          rustup target add wasm32-unknown-unknown
+
+      - name: Build module deterministically (Builder B)
+        run: |
+          set -euo pipefail
+          if ! [[ "${MODULE_ID}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
+            echo "error: invalid MODULE_ID '${MODULE_ID}'" >&2
+            exit 1
+          fi
+          mkdir -p out/builder-b
+          bash scripts/build-module.sh \
+            --module "${MODULE_ID}" \
+            --out out/builder-b
+
+      - name: Upload Builder B unsigned artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: builder-b-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+          path: |
+            out/builder-b/*.zip
+            out/builder-b/module.toml
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-and-publish:
+    name: Verify Double-Build Determinism & Publish Unsigned Candidate
+    needs:
+      - builder-a
+      - builder-b
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      MODULE_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+      PUBLISH_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+      INPUT_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download Builder A artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: builder-a-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+          path: artifacts/builder-a
+
+      - name: Download Builder B artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: builder-b-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+          path: artifacts/builder-b
+
+      - name: Verify byte-for-byte determinism and emit candidate.json
+        id: verify
+        run: |
+          set -euo pipefail
+          if ! [[ "${MODULE_ID}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
+            echo "error: invalid MODULE_ID '${MODULE_ID}'" >&2
+            exit 1
+          fi
+
+          ZIP_A="artifacts/builder-a/${MODULE_ID}.zip"
+          ZIP_B="artifacts/builder-b/${MODULE_ID}.zip"
+          TOML_A="artifacts/builder-a/module.toml"
+          TOML_B="artifacts/builder-b/module.toml"
+
+          SHA_A="$(sha256sum "${ZIP_A}" | awk '{print $1}')"
+          SHA_B="$(sha256sum "${ZIP_B}" | awk '{print $1}')"
+          TOML_SHA_A="$(sha256sum "${TOML_A}" | awk '{print $1}')"
+          TOML_SHA_B="$(sha256sum "${TOML_B}" | awk '{print $1}')"
+
+          echo "builder_a_zip_sha256=${SHA_A}"
+          echo "builder_b_zip_sha256=${SHA_B}"
+          echo "builder_a_toml_sha256=${TOML_SHA_A}"
+          echo "builder_b_toml_sha256=${TOML_SHA_B}"
+
+          if [ "${SHA_A}" != "${SHA_B}" ]; then
+            echo "error: non-deterministic zip output! builder-a=${SHA_A} != builder-b=${SHA_B}" >&2
+            exit 1
+          fi
+          if [ "${TOML_SHA_A}" != "${TOML_SHA_B}" ]; then
+            echo "error: non-deterministic module.toml output! builder-a=${TOML_SHA_A} != builder-b=${TOML_SHA_B}" >&2
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "${ZIP_A}" "dist/${MODULE_ID}.zip"
+          cp "${TOML_A}" "dist/module.toml"
+
+          bash scripts/build-module.sh \
+            --emit-candidate-only \
+            --module "${MODULE_ID}" \
+            --out dist \
+            --commit "${GITHUB_SHA}" \
+            --workflow "${GITHUB_WORKFLOW}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --builder-a-sha256 "${SHA_A}" \
+            --builder-b-sha256 "${SHA_B}"
+
+          {
+            echo "builder_a_sha256=${SHA_A}"
+            echo "builder_b_sha256=${SHA_B}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload verified unsigned candidate bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-candidate-${{ github.event_name == 'workflow_dispatch' && inputs.module || 'browser-p2p-guard' }}
+          path: |
+            dist/*.zip
+            dist/module.toml
+            dist/*-candidate.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish unsigned GitHub Release candidate
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILDER_A_SHA256: ${{ steps.verify.outputs.builder_a_sha256 }}
+          BUILDER_B_SHA256: ${{ steps.verify.outputs.builder_b_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_RELEASE_TAG}" ]; then
+            if ! [[ "${INPUT_RELEASE_TAG}" =~ ^[A-Za-z0-9._-]{1,100}$ ]]; then
+              echo "error: invalid release_tag '${INPUT_RELEASE_TAG}'" >&2
+              exit 1
+            fi
+            RELEASE_TAG="${INPUT_RELEASE_TAG}"
+          else
+            RELEASE_TAG="candidate-${MODULE_ID}-${GITHUB_SHA:0:12}"
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          cat > "${NOTES_FILE}" <<EOF
+          Unsigned reproducible build candidate for \`${MODULE_ID}\`.
+
+          - **Source commit:** \`${GITHUB_SHA}\`
+          - **Builder A SHA-256:** \`${BUILDER_A_SHA256}\`
+          - **Builder B SHA-256:** \`${BUILDER_B_SHA256}\`
+          - **Workflow run:** \`${GITHUB_WORKFLOW}\` (#\`${GITHUB_RUN_ID}\`)
+
+          > This release contains **unsigned** build candidates only (GitHub Actions holds zero signing keys).
+          > Publishing to \`https://shirabe.de/official-modules/index.toml\` requires independent \`netcup\` \`--network=none\` rebuild verification, human review in the Local Mac Approval Workbench, and isolated offline \`kirika-sign\` prehashed Ed25519 minisign (\`ED\`) signing.
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              "dist/${MODULE_ID}.zip" \
+              "dist/module.toml" \
+              "dist/${MODULE_ID}-candidate.json" \
+              --clobber
+          else
+            EXTRA_ARGS=(--target "${GITHUB_SHA}")
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              EXTRA_ARGS=(--verify-tag)
+            fi
+            gh release create "${RELEASE_TAG}" \
+              "dist/${MODULE_ID}.zip" \
+              "dist/module.toml" \
+              "dist/${MODULE_ID}-candidate.json" \
+              "${EXTRA_ARGS[@]}" \
+              --title "Unsigned Candidate: ${MODULE_ID} (${RELEASE_TAG})" \
+              --notes-file "${NOTES_FILE}"
+          fi
+          rm -f "${NOTES_FILE}"
